@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.0 — 2026-12-05
+
 - **Fixed: Claude Code's account dialog and agent view broke `ccc` sessions.**
   Claude Code now records which signed-in account wrote each transcript, and
   when a session is resumed under a different account it holds the first
