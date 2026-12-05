@@ -44,6 +44,20 @@ const BG_WAIT_CEILING_VAR: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
 /// cache TTL, or removed when there is none, so a child never runs on a TTL
 /// inherited from the agent or shell above it.
 const PROMPT_CACHE_TTL_VAR: &str = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+/// Claude Code features ccc turns off in every child, each by setting its
+/// variable to `1` (semantics checked against Claude Code 2.1.337):
+///
+/// - The account dialog. Under login auth Claude Code stamps each transcript
+///   with the account that wrote it, and on resuming under another account it
+///   holds the first message until the user picks one; its "copy" choice
+///   moves the conversation to a new session id. ccc picks the account on
+///   purpose and resumes across accounts.
+/// - Agent view and its on-demand daemon. A session the daemon adopts is
+///   re-forked under a new session id and outlives the child ccc supervises.
+const DISABLE_VARS: [&str; 2] = [
+    "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG",
+    "CLAUDE_CODE_DISABLE_AGENT_VIEW",
+];
 
 /// The native field `parse` writes with the process's cost in USD: the sum
 /// of the costs its `result` events state, or `null` when none states one.
@@ -420,6 +434,7 @@ fn build(r: &Resolved, c: &Common, d: &ClaudeDriver) -> Result<Invocation> {
         Some(ttl) => env_set.push((PROMPT_CACHE_TTL_VAR.into(), ttl.as_str().into())),
         None => env_remove.push(PROMPT_CACHE_TTL_VAR.into()),
     }
+    env_set.extend(DISABLE_VARS.map(|var| (var.into(), "1".into())));
 
     Ok(Invocation {
         program: binary_in(d.env, "CCC_CLAUDE_BIN", "claude"),
@@ -1006,6 +1021,50 @@ mod tests {
     }
 
     #[test]
+    fn every_account_and_mode_disables_the_account_dialog_and_agent_view() {
+        let dir = TempDir::new("claude-disable-vars");
+        dir.write_file("team03.token", "sk-ant-oat-secret\n", 0o600);
+        dir.write_file("team.key", "sk-ant-api-secret\n", 0o600);
+        let token = Account {
+            profile: "team03".into(),
+            auth: ClaudeAuth::Token,
+            token_dir: dir.path().to_path_buf(),
+            profiles_dir: PathBuf::from("/nope"),
+            key_file: None,
+        };
+        let config_dir = Account {
+            profile: "personal".into(),
+            auth: ClaudeAuth::ConfigDir,
+            token_dir: PathBuf::from("/tokens"),
+            profiles_dir: PathBuf::from("/profiles"),
+            key_file: None,
+        };
+        let key = Account::for_key(&key_config(&dir), "team", &env(&[])).unwrap();
+
+        // An inherited `0` would leave a set-if-absent `build` with the
+        // feature on.
+        let e = env(&DISABLE_VARS.map(|var| (var, "0")));
+        for account in [Some(token), Some(config_dir), Some(key), None] {
+            for mode in [
+                run_mode(),
+                one_shot(resumed("9f22dd1b", false)),
+                interactive("/ccc", Origin::Fresh),
+                interactive("/ccc", resumed("9f22dd1b", false)),
+                interactive("/ccc", resumed("9f22dd1b", true)),
+            ] {
+                let label = format!("{:?} {mode:?}", account.as_ref().map(|a| a.auth));
+                let mut d = driver(&e);
+                d.account = account.clone();
+                let i = d.build(&resolved(), &common(mode)).unwrap();
+                for var in DISABLE_VARS {
+                    assert_eq!(i.env_values(var), ["1"], "{var} {label}");
+                    assert!(!i.env_remove.iter().any(|k| k == var), "{var} {label}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn agent_without_tools_or_effort_omits_them() {
         let mut r = resolved();
         r.tools = None;
@@ -1052,6 +1111,8 @@ mod tests {
             vec![
                 (TOKEN_VAR.to_string(), "sk-ant-oat-secret".to_string()),
                 (BG_WAIT_CEILING_VAR.to_string(), "0".to_string()),
+                (DISABLE_VARS[0].to_string(), "1".to_string()),
+                (DISABLE_VARS[1].to_string(), "1".to_string()),
             ]
         );
         assert!(i.env_remove.contains(&CONFIG_DIR_VAR.to_string()));
@@ -1083,6 +1144,8 @@ mod tests {
                 vec![
                     (TOKEN_VAR.to_string(), "secret".to_string()),
                     (BG_WAIT_CEILING_VAR.to_string(), "0".to_string()),
+                    (DISABLE_VARS[0].to_string(), "1".to_string()),
+                    (DISABLE_VARS[1].to_string(), "1".to_string()),
                 ]
             );
             assert!(i.env_remove.contains(&var.to_string()), "{var}");

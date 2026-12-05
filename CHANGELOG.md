@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Fixed: Claude Code's account dialog and agent view broke `ccc` sessions.**
+  Claude Code now records which signed-in account wrote each transcript, and
+  when a session is resumed under a different account it holds the first
+  message until you choose an account. Its "copy" option continues the
+  conversation under a new session id. `ccc` chooses the account on purpose
+  and often resumes on a different one, so `ccc launch --resume` kept hitting
+  this prompt when profiles sign in through their config directory (long-lived
+  tokens and API keys don't record an owner). Separately, the agents view's
+  background daemon could take over a `ccc launch` session. It restarted the
+  session under a new id, kept it running after the launch ended, and
+  `ccc --resume` of the original id then opened a stub of the conversation;
+  `ccc` warned "the harness reported session id …, expected …". Every Claude
+  child now runs with `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` and
+  `CLAUDE_CODE_DISABLE_AGENT_VIEW=1`, overriding any inherited value. Agent
+  view outside `ccc` is unaffected.
+
 - **Choose Claude's prompt-cache lifetime per agent.** Claude Code keeps a
   prompt cache that expires after 5 minutes by default; a new `cache_ttl`
   setting (`5m` or `1h`) chooses it per agent. Set it in the agent

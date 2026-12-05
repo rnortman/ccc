@@ -7788,7 +7788,15 @@ mod tests {
         let LaunchPrepared { inv, account, .. } =
             launch_invocation(&ctx, prepared, None, vec![]).unwrap();
         assert_eq!(account, None);
-        assert!(inv.env_set.is_empty(), "{inv:?}");
+        assert_eq!(
+            inv.env_set,
+            [
+                "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG",
+                "CLAUDE_CODE_DISABLE_AGENT_VIEW"
+            ]
+            .map(|var| (var.to_string(), "1".to_string())),
+            "{inv:?}"
+        );
         for var in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] {
             assert!(!inv.env_remove.iter().any(|v| v == var), "{inv:?}");
         }
