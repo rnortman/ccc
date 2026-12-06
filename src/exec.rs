@@ -2871,6 +2871,7 @@ fn selected(choice: crate::select::Choice) -> Selected {
         notes.push(format!("falling back to configured order: {reason}"));
     }
     notes.extend(choice.tier_note());
+    notes.extend(choice.stage_note());
     notes.extend(choice.key_notes.iter().cloned());
     Selected {
         account: choice.account,
@@ -3596,6 +3597,29 @@ mod tests {
                     + "; not a candidate",
                 "team03 chosen from tier 2: in the 5-hour ramp".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn a_selection_spending_the_fable_reserve_is_noted() {
+        let f = Fixture::new("selection-stage-note");
+        f.token("team03");
+        // 20 % general left, all of it held back for the 90 % Fable left.
+        let usage = || {
+            let mut held = snapshot(f.now, "team03", 0.0, 80.0);
+            held.windows.push(UsageWindow {
+                key: "7-day_fable".to_string(),
+                utilization: 10.0,
+                resets_at: at(f.now, 100),
+            });
+            report(vec![held])
+        };
+        let ctx = f.ctx(&usage);
+        let selected = select_account(&ctx, &resolved(), &(ctx.usage)()).unwrap();
+        assert_eq!(selected.account.profile, "team03");
+        assert_eq!(
+            selected.notes[1..],
+            ["no profile has general quota beyond the Fable reserve; team03 spends into it"]
         );
     }
 

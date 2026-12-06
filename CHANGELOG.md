@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **An API key is now spent before the Fable reserve.** For non-Fable work,
+  `ccc` holds back the general quota each profile's Fable bucket will need.
+  When that zeroed every profile, `ccc` used to score them again without the
+  reserve and spend it, so general quota went on Sonnet, Opus or Haiku and the
+  Fable quota it was held for could no longer be used that week; a key was
+  tried only when no profile scored above zero even then. Now a key whose
+  `models` match the model, and that is in budget, takes the turn first, and
+  the reserve is spent only when no key does. A site with such a key
+  therefore spends it earlier than before. The order is the new
+  `[claude.selection] stage_order`, default
+  `["quota", "api-key", "fable-reserve"]`;
+  `stage_order = ["quota", "fable-reserve", "api-key"]` restores the previous
+  behaviour. It must name each stage once with `quota` first; anything else
+  is refused at load. A profile the reserve alone zeroed now says `general
+  quota is held for Fable` (in `ccc which`, its tier-2 note and the key
+  note) where it said `weekly score is zero`; a turn that spends the reserve
+  notes `no profile has general quota beyond the Fable reserve; <profile>
+  spends into it`; and `ccc which --json` has a new top-level `stage`
+  (`quota`, `api-key`, `fable-reserve` or `null`).
+
 ## 0.8.0 — 2026-12-06
 
 - **`ccc run` and `ccc resume` sessions identify themselves as `ccc`.**

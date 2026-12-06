@@ -321,6 +321,7 @@ general_windows = ["seven_day", "7-day_opus*"]    # globs over snapshot window k
 fable_windows = ["7-day_fable*"]
 fable_general_ratio = 0.5   # 1% of the Fable bucket costs this much of the general one
 reserve_general_for_fable = true
+stage_order = ["quota", "api-key", "fable-reserve"]   # or ["quota", "fable-reserve", "api-key"]
 mqtt_quiesce_ms = 1500
 mqtt_timeout_ms = 8000      # bounds the whole read: connect, fetch, disconnect
 
@@ -525,7 +526,12 @@ fable model:  score = weight × gate5 × min(rate_f, rate_g / ratio)
 otherwise:    score = weight × gate5 × max(0, (100 - util_g) - ratio × (100 - util_f)) / hours_g
 
 tier    = 1 if gate5 == 1 and score > 0, else 2
-winner  = lowest tier, then highest score, then earliest in profiles
+stages  = quota, then the rest of stage_order:
+          quota          a profile scoring > 0 with the Fable reserve in force
+          api-key        an API key that may be spent (see "API key accounts")
+          fable-reserve  a profile scoring > 0 once the reserve is ignored
+winner  = the first stage with a member; within a profile stage, lowest tier,
+          then highest score, then earliest in profiles
 ```
 
 `floor` and `knee` are percent of the 5-hour window *remaining*, so
@@ -539,7 +545,23 @@ Fable work spends both weekly buckets, so it is scored by whichever runs out
 first; other work is scored against the general remainder net of what the Fable
 remainder will need, so both buckets can be spent by the end of the week. The
 reserve term is zero for an account with no Fable bucket — there is nothing to
-hold quota back for. A profile is excluded outright when it carries an
+hold quota back for. The reserve is held until the stage order says otherwise:
+when it zeroes every usable candidate, the default
+`stage_order = ["quota", "api-key", "fable-reserve"]` tries the API keys first
+and spends the reserve only when no key takes the turn, while
+`["quota", "fable-reserve", "api-key"]` spends the reserve first and leaves
+the keys last. `quota` must come first and every stage must be named once.
+Either way the reserve is spent only for non-Fable work, only with
+`reserve_general_for_fable = true`, and only on a profile that scores above
+zero without it; its rows carry the note `scored without the Fable reserve (it
+zeroed every candidate)`, and `ccc which` and the spawn record add `no profile
+has general quota beyond the Fable reserve; <profile> spends into it`. A row
+the reserve alone zeroed says `general quota is held for Fable` where another
+zero row says `weekly score is zero`; `ccc which --json` names the stage that
+supplied the account in its top-level `stage` (`quota`, `api-key`,
+`fable-reserve`, or `null` when none did and the last resort below chose).
+When no stage supplies an account, the best usable profile takes the turn,
+else preference order does. A profile is excluded outright when it carries an
 exhausted flag for a bucket the model draws on (see "Usage limits"), its auth
 is not `ok`, its reading is stale or carried forward, or its 5-hour window is
 at or below its floor. An account above its knee with a positive score (tier 1) beats any
@@ -584,7 +606,8 @@ snapshot reports the next real reset, so the account keeps its pull for as
 long as it has quota left; `min_time_left_h` therefore sets how strong that
 pull is. Neither knob can turn a zero score positive or a positive one zero,
 so they reorder candidates within a tier and never move one across tiers,
-and they do not change when an API key may spend. The fallback to `profiles`
+and they do not change when an API key may spend or which stage a candidate
+is in. The fallback to `profiles`
 order has no scores and ignores them. `ccc which` notes each knob that did
 something on the candidate's row (`weight 1.5`, `general reset moved 36 h
 earlier, to <time>`, `weekly_reset_at <time> not applied to the Fable bucket:
@@ -710,8 +733,10 @@ it is the way to test an account.
 ## API key accounts
 
 A Claude Platform API key with a monthly dollar budget — a Team plan's
-included API credit, say — can sit beside the subscription profiles as a last
-resort. `ccc` spends it only when no profile can take a turn, keeps its own
+included API credit, say — can sit beside the subscription profiles. By
+default it is the stage before the Fable reserve: `ccc` spends it only when no
+profile can take a turn without spending general quota the Fable bucket
+needs, keeps its own
 estimate of what the key has spent this month, and stops using it when that
 estimate reaches the budget or when the Platform refuses a turn for spend.
 
@@ -758,7 +783,12 @@ exit 2 before anything runs.
 the turn on that key, with no selection, no budget check and no exhausted
 check; the turn is still charged and can still raise the exhausted flag.
 Without `--profile`, a key is considered whenever no profile can take the
-turn, which means no profile is usable with a score above zero. Being set
+turn, which means no profile scores above zero with the Fable reserve in
+force. A profile whose general remainder is all held for Fable cannot take
+it (`general quota is held for Fable`); with
+`stage_order = ["quota", "fable-reserve", "api-key"]` such a profile spends
+the reserve first, as before, and the key is considered only when no profile
+is usable with a score above zero even without the reserve. Being set
 aside after a usage limit, having no credential, an exhausted flag for a
 bucket the model draws on, a spent weekly bucket, the 5-hour floor, and a
 stale, carried-forward or missing reading all mean a profile cannot take it.
@@ -785,8 +815,11 @@ Otherwise selection ends as it would without keys, with a note saying why
 each key was passed over.
 
 So `models = ["*fable*"]` gives the key to Fable work only, when every
-account's Fable or general bucket is spent; `models = ["*"]` gives it to
-whichever class runs dry first. A subscription usage limit (see "Usage
+account's Fable or general bucket is spent, and leaves non-Fable work to
+spend the Fable reserve; `models = ["*"]` gives it to whichever class runs
+dry first. A key whose `models` match non-Fable models is what protects the
+Fable quota: non-Fable work moves to it once every profile's general
+remainder is held for Fable. A subscription usage limit (see "Usage
 limits") continues the session on a key when the rule holds over the profiles
 left, including in a one-profile setup; a key turn refused for spend
 continues on a profile that can take it, or ends in exit 4.

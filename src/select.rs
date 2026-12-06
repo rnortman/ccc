@@ -9,9 +9,16 @@
 //! A missing weekly window is a bucket the account does not have, and a model
 //! that spends that bucket cannot use the account.
 //!
-//! Candidates rank by tier before score: an account above its 5-hour knee with
-//! a positive score (tier 1) beats any account in its 5-hour ramp or scoring
-//! zero (tier 2), whatever the weekly rates say.
+//! Accounts are taken by stage, in `[claude.selection] stage_order`: `quota`
+//! (a profile scoring above zero with the Fable reserve in force), `api-key`
+//! (an API key that may be spent) and `fable-reserve` (a profile scoring above
+//! zero once the reserve is ignored). When no stage supplies one, the best
+//! usable profile, else preference order, takes the turn.
+//!
+//! Within the `quota` and `fable-reserve` stages candidates rank by tier before
+//! score: an account above its 5-hour knee with a positive score (tier 1)
+//! beats any account in its 5-hour ramp or scoring zero (tier 2), whatever the
+//! weekly rates say, and ties go to `profiles` order.
 
 use std::collections::BTreeMap;
 
@@ -21,7 +28,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::audit_view::sanitize;
 use crate::budget::{Accounts, BudgetView, ProfileFlags};
-use crate::config::{ApiKeyConfig, ClaudeConfig, EnvSource, SelectionConfig};
+use crate::config::{ApiKeyConfig, ClaudeConfig, EnvSource, SelectionConfig, Stage};
 use crate::glob::any_match;
 use crate::harness::claude::Account;
 use crate::harness::diag;
@@ -65,6 +72,10 @@ pub struct Scored {
     pub weight: f64,
     pub gate5: f64,
     pub score: f64,
+    /// The Fable reserve, and nothing else, zeroed this profile's weekly
+    /// term: the reserve was applied, the general bucket is not spent, and
+    /// what it has left is all held for Fable.
+    pub held_for_fable: bool,
     pub usable: bool,
     /// Why this profile is unusable; always `None` for a candidate.
     pub reason: Option<String>,
@@ -97,6 +108,7 @@ impl Scored {
         match self.candidate_tier() {
             1 => None,
             _ if self.gate5 < 1.0 => Some("in the 5-hour ramp"),
+            _ if self.held_for_fable => Some(HELD_FOR_FABLE),
             _ => Some("weekly score is zero"),
         }
     }
@@ -106,6 +118,9 @@ impl Scored {
         (!self.notes.is_empty()).then(|| self.notes.join("; "))
     }
 }
+
+/// Why a profile the Fable reserve zeroed scores zero.
+const HELD_FOR_FABLE: &str = "general quota is held for Fable";
 
 /// Why a scored profile is unusable, as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -169,8 +184,8 @@ fn flag_out(flags: Option<&ProfileFlags>, fable: bool) -> Option<(Out, String)> 
 
 impl Choice {
     /// Writes everything the operator needs to understand this choice to
-    /// stderr: the dropped profiles, any fallback to preference order, and a
-    /// tier-2 winner.
+    /// stderr: the dropped profiles, any fallback to preference order, a
+    /// tier-2 winner and a winner spending the Fable reserve.
     pub fn report(&self) {
         for warning in &self.warnings {
             diag(warning);
@@ -180,6 +195,9 @@ impl Choice {
         }
         if let Some(note) = self.tier_note() {
             diag(note);
+        }
+        if let Some(note) = self.stage_note() {
+            diag(format_args!("note: {note}"));
         }
         for note in &self.key_notes {
             diag(format_args!("note: {note}"));
@@ -195,6 +213,17 @@ impl Choice {
             .find(|s| s.usable && s.profile == self.account.profile)?;
         let reason = winner.tier_two_reason()?;
         Some(format!("{} chosen from tier 2: {reason}", winner.profile))
+    }
+
+    /// Says that the chosen profile spends the Fable reserve; `None` unless
+    /// the `fable-reserve` stage supplied it.
+    pub fn stage_note(&self) -> Option<String> {
+        (self.stage == Some(Stage::FableReserve)).then(|| {
+            format!(
+                "no profile has general quota beyond the Fable reserve; {} spends into it",
+                self.account.profile
+            )
+        })
     }
 }
 
@@ -231,7 +260,7 @@ pub struct Keys {
 pub enum KeyDecision {
     /// No key is configured, or keys are not eligible for this turn.
     Ineligible,
-    /// A profile with a positive score won; keys were not looked at.
+    /// A profile won before the `api-key` stage was reached.
     ProfileWon,
     /// Usage data is unavailable, so preference order picks a profile.
     UsageUnknown,
@@ -254,13 +283,19 @@ pub struct Choice {
     pub keys: KeyDecision,
     /// What the key rule has to say about this choice, one line each.
     pub key_notes: Vec<String>,
+    /// The stage that supplied the account; `None` for the last resort and
+    /// for a degraded choice.
+    pub stage: Option<Stage>,
 }
 
 /// Pick the account for a Claude run: drop profiles with no local credential,
 /// score the rest against the retained usage and their exhausted flags, and
-/// take the best profile with a positive score. When none has one, an API key
-/// takes the run; when usage data is unavailable and some candidate has no
-/// flag in force for the model, preference order does.
+/// walk the stages: the best profile scoring above zero with the Fable reserve
+/// in force, then the `api-key` and `fable-reserve` stages in
+/// `[claude.selection] stage_order`. When no stage supplies an account, the
+/// best usable profile takes the run, else, when usage data is unavailable
+/// and some candidate has no flag in force for the model, preference order
+/// does.
 ///
 /// Profiles and keys named in `exclude` are not considered at all.
 ///
@@ -323,13 +358,16 @@ pub fn choose(
         UsageSource::Report(r) => (Some(r), None),
     };
 
-    let scored = if names.is_empty() {
-        Vec::new()
-    } else {
+    let sel = &claude.selection;
+    let unscored_reason = degraded.clone().unwrap_or_default();
+    let score = |reserve: bool| -> Vec<Scored> {
+        if names.is_empty() {
+            return Vec::new();
+        }
         match report {
-            Some(r) => score_flagged(&claude.selection, tuning, &names, r, model, now, flags),
+            Some(r) => score_flagged(sel, tuning, &names, r, model, now, flags, reserve),
             None => {
-                let reason = degraded.clone().unwrap_or_default();
+                let reason = &unscored_reason;
                 names
                     .iter()
                     .map(|p| {
@@ -337,12 +375,10 @@ pub fn choose(
                             flag_out(flags.get(p), fable).unwrap_or((Out::NoData, reason.clone()));
                         unscored(tuning, p, model, out, reason)
                     })
-                    .collect::<Vec<_>>()
+                    .collect()
             }
         }
     };
-
-    let best = best_of(&scored);
     let winner = |profile: &str| {
         candidates
             .iter()
@@ -350,75 +386,106 @@ pub fn choose(
             .cloned()
             .expect("the scored profiles are the candidate profiles")
     };
-    let wins_outright = best.as_deref().and_then(|profile| {
-        scored
-            .iter()
-            .find(|s| s.profile == profile && s.score > 0.0)
-            .map(|_| profile)
-    });
-    let mut key_notes = Vec::new();
-    // TODO(api-key-priority-over-quota): keys never outrank a profile with quota; see TODO.md.
-    let decision = if !keys.eligible || claude.api_keys.is_empty() {
-        KeyDecision::Ineligible
-    } else if wins_outright.is_some() {
-        KeyDecision::ProfileWon
-    } else if degraded.is_some() && scored.iter().any(|s| !is_flagged(s)) {
-        // TODO(key-spend-on-flags-without-usage-data): the unflagged-candidate condition
-        // narrows the owner's no-key rule; see TODO.md.
-        // Nothing is known of the unflagged candidates: one of them is tried.
-        KeyDecision::UsageUnknown
-    } else {
-        // No profile can take the work: the key does.
-        let cannot: Vec<String> = excluded
-            .iter()
-            .map(|p| format!("{p}: set aside"))
-            .chain(
-                scored
-                    .iter()
-                    .map(|s| format!("{}: {}", s.profile, profile_state(s))),
-            )
-            .collect();
-        let views = || read.get_or_init(accounts).keys.clone();
-        let (took, passed) = pick_key(claude, tuning, env, model, exclude, &views);
-        if let Some((name, view)) = &took {
-            key_notes.push(format!(
-                "no profile can take {model} ({}); using API key {name}: ${:.2} of ${:.2} spent this month{}",
-                cannot.join("; "),
-                view.spent_usd,
-                view.budget_usd,
-                if view.remote {
-                    String::new()
-                } else {
-                    format!(" ({})", crate::budget::THIS_HOST_ONLY)
-                },
-            ));
-        } else {
-            key_notes.extend(
-                passed
-                    .iter()
-                    .map(|(name, why)| format!("API key {name} passed over: {why}")),
-            );
-        }
-        KeyDecision::Looked {
-            took: took.map(|(name, _)| name),
-            passed,
-        }
-    };
+    let keys_ineligible = !keys.eligible || claude.api_keys.is_empty();
 
-    if let KeyDecision::Looked {
-        took: Some(name), ..
-    } = &decision
-    {
-        let account = Account::for_key(claude, name, env).expect("a taken key is a configured key");
-        return Ok(Choice {
-            account,
-            scored,
-            degraded: None,
-            warnings,
-            keys: decision,
-            key_notes,
-        });
+    // `quota`: a profile scoring above zero with the reserve in force.
+    let mut scored = score(sel.reserve_general_for_fable);
+    let mut won = positive_best(&scored).map(|p| (p, Stage::Quota));
+    let mut decision = None;
+    let mut key_notes = Vec::new();
+
+    // Config validation puts `quota` first and each stage once.
+    for &stage in &sel.stage_order[1..] {
+        if won.is_some() {
+            break;
+        }
+        match stage {
+            Stage::Quota => unreachable!("quota is taken before the walk"),
+            Stage::ApiKey => {
+                // TODO(api-key-priority-over-quota): keys never outrank a profile with quota; see TODO.md.
+                let d = if keys_ineligible {
+                    KeyDecision::Ineligible
+                } else if degraded.is_some() && scored.iter().any(|s| !is_flagged(s)) {
+                    // TODO(key-spend-on-flags-without-usage-data): the unflagged-candidate condition
+                    // narrows the owner's no-key rule; see TODO.md.
+                    // Nothing is known of the unflagged candidates: one of them is tried.
+                    KeyDecision::UsageUnknown
+                } else {
+                    // No profile can take the work: the key does.
+                    let cannot: Vec<String> = excluded
+                        .iter()
+                        .map(|p| format!("{p}: set aside"))
+                        .chain(
+                            scored
+                                .iter()
+                                .map(|s| format!("{}: {}", s.profile, profile_state(s))),
+                        )
+                        .collect();
+                    let views = || read.get_or_init(accounts).keys.clone();
+                    let (took, passed) = pick_key(claude, tuning, env, model, exclude, &views);
+                    if let Some((name, view)) = &took {
+                        key_notes.push(format!(
+                            "no profile can take {model} ({}); using API key {name}: ${:.2} of ${:.2} spent this month{}",
+                            cannot.join("; "),
+                            view.spent_usd,
+                            view.budget_usd,
+                            if view.remote {
+                                String::new()
+                            } else {
+                                format!(" ({})", crate::budget::THIS_HOST_ONLY)
+                            },
+                        ));
+                    } else {
+                        key_notes.extend(
+                            passed
+                                .iter()
+                                .map(|(name, why)| format!("API key {name} passed over: {why}")),
+                        );
+                    }
+                    KeyDecision::Looked {
+                        took: took.map(|(name, _)| name),
+                        passed,
+                    }
+                };
+                if let KeyDecision::Looked {
+                    took: Some(name), ..
+                } = &d
+                {
+                    let account = Account::for_key(claude, name, env)
+                        .expect("a taken key is a configured key");
+                    return Ok(Choice {
+                        account,
+                        scored,
+                        degraded: None,
+                        warnings,
+                        keys: d,
+                        key_notes,
+                        stage: Some(Stage::ApiKey),
+                    });
+                }
+                decision = Some(d);
+            }
+            Stage::FableReserve => {
+                // The reserve held back quota the scores did not show: only
+                // with scored usage, a non-Fable model, the reserve on and
+                // something usable that it zeroed.
+                let applies = report.is_some()
+                    && !fable
+                    && sel.reserve_general_for_fable
+                    && scored.iter().any(|s| s.usable);
+                if applies {
+                    scored = score(false);
+                    won = positive_best(&scored).map(|p| (p, Stage::FableReserve));
+                }
+            }
+        }
     }
+    // The `api-key` stage was not reached: a profile won first.
+    let decision = decision.unwrap_or(if keys_ineligible {
+        KeyDecision::Ineligible
+    } else {
+        KeyDecision::ProfileWon
+    });
 
     if candidates.is_empty() {
         let suffix = if key_notes.is_empty() {
@@ -438,9 +505,10 @@ pub fn choose(
         );
     }
 
-    let account = match best {
-        Some(profile) => winner(&profile),
-        None => {
+    let (account, stage) = match (won, best_of(&scored)) {
+        (Some((profile, stage)), _) => (winner(&profile), Some(stage)),
+        (None, Some(profile)) => (winner(&profile), None),
+        (None, None) => {
             if degraded.is_none() {
                 degraded = Some(format!(
                     "no candidate is usable ({})",
@@ -457,10 +525,11 @@ pub fn choose(
             }
             // The first candidate with no flag in force for the model, else
             // the first.
-            scored
+            let account = scored
                 .iter()
                 .find(|s| !is_flagged(s))
-                .map_or_else(|| candidates[0].clone(), |s| winner(&s.profile))
+                .map_or_else(|| candidates[0].clone(), |s| winner(&s.profile));
+            (account, None)
         }
     };
 
@@ -471,7 +540,17 @@ pub fn choose(
         warnings,
         keys: decision,
         key_notes,
+        stage,
     })
+}
+
+/// The profile [`best_of`] names, when it scores above zero.
+fn positive_best(scored: &[Scored]) -> Option<String> {
+    let best = best_of(scored)?;
+    scored
+        .iter()
+        .any(|s| s.profile == best && s.score > 0.0)
+        .then_some(best)
 }
 
 /// A scored profile's state in one phrase: its unusable reason, or why a
@@ -479,6 +558,7 @@ pub fn choose(
 fn profile_state(s: &Scored) -> String {
     match &s.reason {
         Some(reason) => reason.clone(),
+        None if s.held_for_fable => HELD_FOR_FABLE.to_string(),
         None => "weekly score is zero".to_string(),
     }
 }
@@ -625,7 +705,7 @@ pub fn key_rows(
         .collect()
 }
 
-/// [`score_flagged`] with no flag in force.
+/// [`score_flagged`] with no flag in force and the configured reserve.
 #[cfg(test)]
 pub fn score_all(
     sel: &SelectionConfig,
@@ -635,12 +715,28 @@ pub fn score_all(
     model: &str,
     now: Timestamp,
 ) -> Vec<Scored> {
-    score_flagged(sel, tuning, profiles, report, model, now, &BTreeMap::new())
+    score_flagged(
+        sel,
+        tuning,
+        profiles,
+        report,
+        model,
+        now,
+        &BTreeMap::new(),
+        sel.reserve_general_for_fable,
+    )
 }
 
-/// Score every candidate, a profile with a flag in force for the model
-/// unusable before its snapshot is looked at, applying the Fable reserve's
-/// all-zero fallback, then note why each usable one below tier 1 is there.
+/// The note on every usable row of a pass that ignores a reserve the
+/// configuration would apply.
+const WITHOUT_RESERVE: &str = "scored without the Fable reserve (it zeroed every candidate)";
+
+/// Score every candidate in one pass, a profile with a flag in force for the
+/// model unusable before its snapshot is looked at, holding the Fable reserve
+/// back when `reserve` is set, then note why each usable one below tier 1 is
+/// there. A pass for a non-Fable model with `reserve` off while
+/// `reserve_general_for_fable` is on notes that on every usable row first.
+#[allow(clippy::too_many_arguments)]
 pub fn score_flagged(
     sel: &SelectionConfig,
     tuning: &Tuning,
@@ -649,32 +745,15 @@ pub fn score_flagged(
     model: &str,
     now: Timestamp,
     flags: &BTreeMap<String, ProfileFlags>,
+    reserve: bool,
 ) -> Vec<Scored> {
     let fable = any_match(&sel.fable_models, model);
-    let mut scored = score_pass(
-        sel,
-        tuning,
-        profiles,
-        report,
-        model,
-        now,
-        sel.reserve_general_for_fable,
-        flags,
-    );
-
-    // A reserve that zeroes every candidate would starve non-Fable work for the
-    // sake of Fable quota nobody is spending; re-score without it. With no
-    // usable candidate at all there is nothing the reserve did, so no re-score.
-    let mut usable = scored.iter().filter(|s| s.usable).peekable();
-    let all_zero = usable.peek().is_some() && usable.all(|s| s.score <= 0.0);
-    if !fable && sel.reserve_general_for_fable && all_zero {
-        scored = score_pass(sel, tuning, profiles, report, model, now, false, flags);
-        for s in scored.iter_mut().filter(|s| s.usable) {
-            s.notes
-                .push("scored without the Fable reserve (it zeroed every candidate)".into());
-        }
-    }
+    let mut scored = score_pass(sel, tuning, profiles, report, model, now, reserve, flags);
+    let unreserved = !fable && !reserve && sel.reserve_general_for_fable;
     for s in scored.iter_mut().filter(|s| s.usable) {
+        if unreserved {
+            s.notes.push(WITHOUT_RESERVE.into());
+        }
         note_tier(s);
     }
     scored
@@ -731,6 +810,7 @@ fn unscored(tuning: &Tuning, profile: &str, model: &str, out: Out, reason: Strin
         weight: tuning.priority(profile, model).weight,
         gate5: 0.0,
         score: 0.0,
+        held_for_fable: false,
         usable: false,
         reason: Some(reason),
         out: Some(out),
@@ -758,6 +838,7 @@ fn score_one(
         weight: f.priority.weight,
         gate5: f.gate5,
         score: 0.0,
+        held_for_fable: false,
         usable: false,
         reason: None,
         out: None,
@@ -797,6 +878,8 @@ fn score_one(
                 _ => 0.0,
             };
             let effective = (100.0 - general.util) - reserve_for_fable;
+            out.held_for_fable =
+                reserve_for_fable > 0.0 && effective <= 0.0 && general.util < 100.0;
             f.gate5 * effective.max(0.0) / general.hours
         }
     };
@@ -1516,7 +1599,7 @@ mod tests {
             profile("a", 0.0, 80.0, Some(10.0)),
             profile("b", 0.0, 90.0, Some(10.0)),
         ]);
-        let scored = score_all(
+        let held = score_all(
             &sel,
             &tun(),
             &names(&["a", "b"]),
@@ -1524,6 +1607,12 @@ mod tests {
             "claude-opus-5[1M]",
             now(),
         );
+        assert!(held
+            .iter()
+            .all(|s| s.usable && s.score == 0.0 && s.held_for_fable));
+        assert_eq!(held[0].notes, vec![HELD_FOR_FABLE]);
+        let scored = score_unreserved(&sel, &names(&["a", "b"]), &r, "claude-opus-5[1M]");
+        assert!(scored.iter().all(|s| !s.held_for_fable));
         assert!((scored[0].score - 0.2).abs() < 1e-9, "{:?}", scored[0]);
         assert!((scored[1].score - 0.1).abs() < 1e-9);
         assert!(scored[0]
@@ -1621,6 +1710,26 @@ mod tests {
             .contains("no usage snapshot"));
     }
 
+    /// The `fable-reserve` stage's pass: no flag in force, the reserve
+    /// ignored.
+    fn score_unreserved(
+        sel: &SelectionConfig,
+        profiles: &[String],
+        report: &UsageReport,
+        model: &str,
+    ) -> Vec<Scored> {
+        score_flagged(
+            sel,
+            &tun(),
+            profiles,
+            report,
+            model,
+            now(),
+            &BTreeMap::new(),
+            false,
+        )
+    }
+
     /// A usable candidate with the given gate and score, noted as scoring
     /// would note it.
     fn candidate(name: &str, gate5: f64, score: f64) -> Scored {
@@ -1634,6 +1743,7 @@ mod tests {
             weight: 1.0,
             gate5,
             score,
+            held_for_fable: false,
             usable: true,
             reason: None,
             out: None,
@@ -1837,21 +1947,22 @@ mod tests {
         assert_eq!(scored[2].notes, Vec::<String>::new());
         assert_eq!(scored[2].tier(), Some(1));
 
-        // The reserve zeroes all three, so they are re-scored without it; the
-        // reserve note comes first and the tier note follows.
+        // The reserve zeroes all three. With it in force the row it alone
+        // zeroed says so; a spent bucket is zero whatever the reserve does.
         let r = report(vec![
             profile("ramp", 92.0, 80.0, Some(10.0)),
             profile("spent", 0.0, 100.0, Some(10.0)),
             profile("fine", 0.0, 90.0, Some(10.0)),
         ]);
-        let scored = score_all(
-            &sel,
-            &tun(),
-            &names(&["ramp", "spent", "fine"]),
-            &r,
-            model,
-            now(),
-        );
+        let all = names(&["ramp", "spent", "fine"]);
+        let held = score_all(&sel, &tun(), &all, &r, model, now());
+        assert_eq!(held[0].notes, vec!["in the 5-hour ramp"]);
+        assert_eq!(held[1].notes, vec!["weekly score is zero"]);
+        assert_eq!(held[2].notes, vec![HELD_FOR_FABLE]);
+
+        // Re-scored without it, the reserve note comes first and the tier
+        // note follows.
+        let scored = score_unreserved(&sel, &all, &r, model);
         let reserve = "scored without the Fable reserve (it zeroed every candidate)";
         assert_eq!(
             scored[0].note().unwrap(),
@@ -3154,5 +3265,231 @@ mod tests {
         let (choice, _) = pick_flagged(&cfg, OPUS, floor(), BTreeMap::new(), all, true);
         assert_eq!(choice.account.profile, "a");
         assert!(choice.degraded.is_some());
+    }
+
+    /// A profile whose general remainder is all held for Fable: 20 % left
+    /// against a 45-point reserve.
+    fn held(name: &str) -> ProfileUsage {
+        profile(name, 0.0, 80.0, Some(10.0))
+    }
+
+    const DEFAULT: [Stage; 3] = [Stage::Quota, Stage::ApiKey, Stage::FableReserve];
+    const LEGACY: [Stage; 3] = [Stage::Quota, Stage::FableReserve, Stage::ApiKey];
+
+    fn with_order(mut cfg: ClaudeConfig, order: [Stage; 3]) -> ClaudeConfig {
+        cfg.selection.stage_order = order.to_vec();
+        cfg
+    }
+
+    fn without_reserve(s: &Scored) -> bool {
+        s.notes.iter().any(|n| n == WITHOUT_RESERVE)
+    }
+
+    #[test]
+    fn every_profile_held_for_fable_takes_the_key_before_the_reserve() {
+        let dir = crate::testutil::TempDir::new("select-stage-key");
+        let cfg = keyed(&dir, &["a", "b"]);
+        let (choice, calls) = pick(&cfg, OPUS, reported(vec![held("a"), held("b")]), &[]);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(calls, 1);
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+        assert_eq!(choice.stage_note(), None);
+        // The table is the reserved one: the zeros that sent the turn to the key.
+        assert!(choice
+            .scored
+            .iter()
+            .all(|s| s.score == 0.0 && s.held_for_fable));
+        assert!(!choice.scored.iter().any(without_reserve));
+        assert_eq!(
+            choice.key_notes,
+            vec![format!(
+                "no profile can take {OPUS} (a: general quota is held for Fable; \
+                 b: general quota is held for Fable); \
+                 using API key team: $10.00 of $420.00 spent this month"
+            )]
+        );
+    }
+
+    #[test]
+    fn with_no_key_to_spend_the_best_profile_spends_the_reserve() {
+        let dir = crate::testutil::TempDir::new("select-stage-reserve");
+        let cfg = keyed(&dir, &["a", "b"]);
+        // b has the more general quota left once the reserve is ignored.
+        let usage = || reported(vec![profile("a", 0.0, 90.0, Some(10.0)), held("b")]);
+        let check = |choice: &Choice| {
+            assert_eq!(choice.account.profile, "b", "{choice:?}");
+            assert_eq!(choice.stage, Some(Stage::FableReserve));
+            assert!(choice.degraded.is_none());
+            assert!(choice.scored.iter().all(without_reserve));
+            assert!(choice.scored.iter().all(|s| !s.held_for_fable));
+            assert_eq!(
+                choice.stage_note().as_deref(),
+                Some("no profile has general quota beyond the Fable reserve; b spends into it")
+            );
+        };
+
+        // The key is out of budget: looked at and passed over.
+        let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], all_at(&cfg, 410.0), true);
+        let choice = choice.unwrap();
+        check(&choice);
+        assert!(matches!(
+            choice.keys,
+            KeyDecision::Looked { took: None, .. }
+        ));
+        assert_eq!(choice.key_notes.len(), 1);
+        assert!(
+            choice.key_notes[0].starts_with("API key team passed over: $410.00"),
+            "{:?}",
+            choice.key_notes
+        );
+
+        // Keys not eligible for the turn, and no key configured.
+        let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], all_at(&cfg, 10.0), false);
+        let choice = choice.unwrap();
+        check(&choice);
+        assert_eq!(choice.keys, KeyDecision::Ineligible);
+        let bare = claude_config(dir.path(), &["a", "b"]);
+        let (choice, _) = pick(&bare, OPUS, usage(), &[]);
+        let choice = choice.unwrap();
+        check(&choice);
+        assert_eq!(choice.keys, KeyDecision::Ineligible);
+
+        // A key whose models match only Fable work leaves the reserve to it.
+        let mut fable_key = claude_config(dir.path(), &["a", "b"]);
+        add_key(&dir, &mut fable_key, "team", &["*fable*"]);
+        let (choice, _) = pick(&fable_key, OPUS, usage(), &[]);
+        let choice = choice.unwrap();
+        check(&choice);
+        assert_eq!(
+            choice.key_notes,
+            vec!["API key team passed over: models do not match"]
+        );
+    }
+
+    #[test]
+    fn the_legacy_order_spends_the_reserve_before_the_key() {
+        let dir = crate::testutil::TempDir::new("select-stage-legacy");
+        let cfg = with_order(keyed(&dir, &["a", "b"]), LEGACY);
+
+        let (choice, calls) = pick(&cfg, OPUS, reported(vec![held("a"), held("b")]), &[]);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "a");
+        assert_eq!(choice.stage, Some(Stage::FableReserve));
+        assert_eq!(choice.keys, KeyDecision::ProfileWon);
+        assert!(choice.key_notes.is_empty());
+        assert!(choice.scored.iter().all(without_reserve));
+        assert_eq!(calls, 1);
+
+        // Only when nothing scores without the reserve either is the key
+        // taken, and the table is the unreserved one.
+        let (choice, _) = pick(&cfg, OPUS, reported(vec![spent("a"), spent("b")]), &[]);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+        assert!(choice.scored.iter().all(without_reserve));
+        assert!(choice.key_notes[0].contains("(a: weekly score is zero; b: weekly score is zero)"));
+
+        // With no key that may be spent the last resort takes the first.
+        let (choice, _) = pick_with(
+            &cfg,
+            OPUS,
+            &reported(vec![spent("a"), spent("b")]),
+            &[],
+            all_at(&cfg, 410.0),
+            true,
+        );
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "a");
+        assert_eq!(choice.stage, None);
+        assert!(matches!(
+            choice.keys,
+            KeyDecision::Looked { took: None, .. }
+        ));
+    }
+
+    #[test]
+    fn a_quota_winner_beside_a_held_profile_says_why_the_held_one_is_zero() {
+        let dir = crate::testutil::TempDir::new("select-stage-quota");
+        for order in [DEFAULT, LEGACY] {
+            let cfg = with_order(keyed(&dir, &["a", "b"]), order);
+            let (choice, _) = pick(&cfg, OPUS, reported(vec![held("a"), fresh("b")]), &[]);
+            let choice = choice.unwrap();
+            assert_eq!(choice.account.profile, "b");
+            assert_eq!(choice.stage, Some(Stage::Quota));
+            assert_eq!(choice.keys, KeyDecision::ProfileWon);
+            assert_eq!(choice.scored[0].notes, vec![HELD_FOR_FABLE]);
+            assert!(!choice.scored.iter().any(without_reserve));
+        }
+    }
+
+    #[test]
+    fn the_order_makes_no_difference_for_fable_work_or_with_the_reserve_off() {
+        let dir = crate::testutil::TempDir::new("select-stage-same");
+        let default = keyed(&dir, &["a", "b"]);
+        let legacy = with_order(default.clone(), LEGACY);
+        let same = |a: &Choice, b: &Choice| {
+            assert_eq!(a.account.profile, b.account.profile);
+            assert_eq!(a.stage, b.stage);
+            assert_eq!(a.keys, b.keys);
+            assert_eq!(a.scored, b.scored);
+            assert_eq!(a.key_notes, b.key_notes);
+        };
+
+        // Fable work: the reserve does not apply, so the key follows quota.
+        for usage in [
+            vec![held("a"), held("b")],
+            vec![profile("a", 0.0, 10.0, Some(100.0)), fresh("b")],
+            vec![profile("a", 0.0, 10.0, Some(100.0))],
+        ] {
+            let (d, _) = pick(&default, FABLE, reported(usage.clone()), &[]);
+            let (l, _) = pick(&legacy, FABLE, reported(usage), &[]);
+            same(&d.unwrap(), &l.unwrap());
+        }
+        let (d, _) = pick(&default, FABLE, reported(vec![held("a"), held("b")]), &[]);
+        assert_eq!(d.unwrap().stage, Some(Stage::Quota));
+        let (d, _) = pick(
+            &default,
+            FABLE,
+            reported(vec![profile("a", 0.0, 10.0, Some(100.0))]),
+            &[],
+        );
+        assert_eq!(d.unwrap().stage, Some(Stage::ApiKey));
+
+        // The reserve off: nothing is held, the held profiles win on quota.
+        let mut off = default.clone();
+        off.selection.reserve_general_for_fable = false;
+        let off_legacy = with_order(off.clone(), LEGACY);
+        let (d, _) = pick(&off, OPUS, reported(vec![held("a"), held("b")]), &[]);
+        let (l, _) = pick(&off_legacy, OPUS, reported(vec![held("a"), held("b")]), &[]);
+        let (d, l) = (d.unwrap(), l.unwrap());
+        same(&d, &l);
+        assert_eq!(d.account.profile, "a");
+        assert_eq!(d.stage, Some(Stage::Quota));
+        assert!(d
+            .scored
+            .iter()
+            .all(|s| !s.held_for_fable && !without_reserve(s)));
+    }
+
+    #[test]
+    fn only_a_profile_the_reserve_alone_zeroed_is_held_for_fable() {
+        let sel = SelectionConfig::default();
+        let all = names(&["held", "spent", "nofable", "partial"]);
+        let r = report(vec![
+            held("held"),
+            profile("spent", 0.0, 100.0, Some(10.0)),
+            profile("nofable", 0.0, 100.0, None),
+            profile("partial", 0.0, 40.0, Some(10.0)),
+        ]);
+        let scored = score_all(&sel, &tun(), &all, &r, OPUS, now());
+        let held: Vec<bool> = scored.iter().map(|s| s.held_for_fable).collect();
+        assert_eq!(held, [true, false, false, false]);
+        assert_eq!(profile_state(&scored[0]), HELD_FOR_FABLE);
+        assert_eq!(profile_state(&scored[1]), "weekly score is zero");
+        assert_eq!(profile_state(&scored[2]), "weekly score is zero");
+        // Fable work holds nothing back.
+        let scored = score_all(&sel, &tun(), &all, &r, FABLE, now());
+        assert!(scored.iter().all(|s| !s.held_for_fable));
     }
 }

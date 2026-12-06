@@ -740,6 +740,7 @@ fn which_output(
             "tools": r.tools,
             "profile": choice.map(|c| c.account.profile.clone()),
             "degraded": choice.and_then(|c| c.degraded.clone()),
+            "stage": choice.and_then(|c| c.stage).map(config::Stage::as_str),
             "candidates": candidates,
             "api_keys": keys.iter().map(key_json).collect::<Vec<_>>(),
             "goose_policy": r.goose,
@@ -2512,6 +2513,7 @@ mod tests {
                     weight: 2.0,
                     gate5: 1.0,
                     score: 0.03,
+                    held_for_fable: false,
                     usable: true,
                     reason: None,
                     out: None,
@@ -2535,6 +2537,7 @@ mod tests {
                     weight: 1.0,
                     gate5: 0.0,
                     score: 0.0,
+                    held_for_fable: false,
                     usable: false,
                     reason: Some(
                         "the 5-hour window is at or below its floor (0.1 % left, floor 1 %)".into(),
@@ -2556,6 +2559,7 @@ mod tests {
                     weight: 1.0,
                     gate5: 1.0,
                     score: 0.0,
+                    held_for_fable: false,
                     usable: false,
                     reason: Some("no Fable weekly window in the snapshot".into()),
                     out: Some(select::Out::NoFableWindow),
@@ -2575,6 +2579,7 @@ mod tests {
                     weight: 1.0,
                     gate5: 0.75,
                     score: 0.8,
+                    held_for_fable: false,
                     usable: true,
                     reason: None,
                     out: None,
@@ -2594,6 +2599,7 @@ mod tests {
                     weight: 1.0,
                     gate5: 1.0,
                     score: 0.0,
+                    held_for_fable: false,
                     usable: true,
                     reason: None,
                     out: None,
@@ -2607,6 +2613,7 @@ mod tests {
             warnings: vec!["profile personal has no credential".into()],
             keys: select::KeyDecision::ProfileWon,
             key_notes: Vec::new(),
+            stage: Some(crate::config::Stage::FableReserve),
         };
         let keys = vec![
             select::KeyRow {
@@ -2717,6 +2724,7 @@ mod tests {
         .unwrap();
         assert_eq!(v["profile"], "team03");
         assert!(v["degraded"].is_null());
+        assert_eq!(v["stage"], "fable-reserve");
         assert_eq!(v["candidates"].as_array().unwrap().len(), 5);
         assert_eq!(v["candidates"][0]["tier"], 1);
         assert!(v["candidates"][1]["tier"].is_null());

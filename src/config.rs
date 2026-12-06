@@ -623,6 +623,9 @@ pub struct SelectionConfig {
     pub fable_windows: Vec<String>,
     pub fable_general_ratio: f64,
     pub reserve_general_for_fable: bool,
+    /// The order in which selection's stages supply an account. Validated to
+    /// name every [`Stage`] once with [`Stage::Quota`] first.
+    pub stage_order: Vec<Stage>,
     pub mqtt_quiesce_ms: u64,
     pub mqtt_timeout_ms: u64,
     /// `[claude.selection.profile.<name>]`: per-profile overrides of the
@@ -731,6 +734,7 @@ impl Default for SelectionConfig {
             fable_windows: vec!["7-day_fable*".to_string()],
             fable_general_ratio: FABLE_GENERAL_RATIO,
             reserve_general_for_fable: true,
+            stage_order: vec![Stage::Quota, Stage::ApiKey, Stage::FableReserve],
             mqtt_quiesce_ms: MQTT_QUIESCE_MS,
             mqtt_timeout_ms: MQTT_TIMEOUT_MS,
             profile: BTreeMap::new(),
@@ -772,7 +776,57 @@ impl SelectionConfig {
                 self.mqtt_timeout_ms
             );
         }
+        let all = [Stage::Quota, Stage::ApiKey, Stage::FableReserve];
+        if self.stage_order.len() != all.len() || !all.iter().all(|s| self.stage_order.contains(s))
+        {
+            anyhow::bail!(
+                "[claude.selection] stage_order must name quota, api-key and fable-reserve once each (got {})",
+                Stage::list(&self.stage_order)
+            );
+        }
+        if self.stage_order[0] != Stage::Quota {
+            anyhow::bail!(
+                "[claude.selection] stage_order must start with quota: a key is not spent while a profile has quota outside the Fable reserve (got {})",
+                Stage::list(&self.stage_order)
+            );
+        }
         Ok(())
+    }
+}
+
+/// A stage of selection: where the account for a turn comes from. Stages
+/// are tried in `[claude.selection] stage_order`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    /// A profile that scores above zero with the Fable reserve in force.
+    Quota,
+    /// An API key that may be spent.
+    ApiKey,
+    /// A profile that scores above zero only once the Fable reserve is
+    /// ignored.
+    FableReserve,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Quota => "quota",
+            Stage::ApiKey => "api-key",
+            Stage::FableReserve => "fable-reserve",
+        }
+    }
+
+    /// `order` as `[a, b, c]`, for error messages.
+    fn list(order: &[Stage]) -> String {
+        let names: Vec<&str> = order.iter().map(|s| s.as_str()).collect();
+        format!("[{}]", names.join(", "))
+    }
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -2567,6 +2621,58 @@ box_ro = [\"{entry}\"]
         // A knee equal to the floor is a step, not an error.
         site_cfg("[claude.selection]\nfive_hour_floor_pct = 5.0\nfive_hour_knee_pct = 5.0\n")
             .unwrap();
+    }
+
+    #[test]
+    fn stage_order_defaults_to_the_key_before_the_fable_reserve() {
+        assert_eq!(
+            site_cfg("").unwrap().claude.selection.stage_order,
+            [Stage::Quota, Stage::ApiKey, Stage::FableReserve]
+        );
+        let legacy = site_cfg(
+            "[claude.selection]\nstage_order = [\"quota\", \"fable-reserve\", \"api-key\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.claude.selection.stage_order,
+            [Stage::Quota, Stage::FableReserve, Stage::ApiKey]
+        );
+    }
+
+    #[test]
+    fn a_stage_order_that_is_not_each_stage_once_with_quota_first_is_refused() {
+        let cases = [
+            (r#"["quota", "api-key"]"#, "once each"),
+            (r#"["quota", "api-key", "api-key"]"#, "once each"),
+            (
+                r#"["quota", "api-key", "fable-reserve", "quota"]"#,
+                "once each",
+            ),
+            (r#"[]"#, "once each"),
+            (
+                r#"["api-key", "quota", "fable-reserve"]"#,
+                "must start with quota",
+            ),
+            (
+                r#"["fable-reserve", "quota", "api-key"]"#,
+                "must start with quota",
+            ),
+        ];
+        for (order, why) in cases {
+            let text = format!("[claude.selection]\nstage_order = {order}\n");
+            let err = site_cfg(&text).unwrap_err().root_cause().to_string();
+            assert!(
+                err.contains("[claude.selection] stage_order"),
+                "{order} gave {err}"
+            );
+            assert!(err.contains(why), "{order} gave {err}");
+        }
+
+        // An unknown name is serde's refusal, which quotes the offending line.
+        let text = "[claude.selection]\nstage_order = [\"quota\", \"api-key\", \"reserve\"]\n";
+        let err = format!("{:#}", site_cfg(text).unwrap_err());
+        assert!(err.contains("stage_order = "), "{err}");
+        assert!(err.contains("unknown variant `reserve`"), "{err}");
     }
 
     #[test]
