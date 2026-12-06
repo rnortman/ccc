@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **The "5-hour window is at or below its floor" reason now shows one
+  decimal place.** claude-usage-mqtt (the daemon that supplies `ccc` with
+  usage readings) now passes on the usage endpoint's fractional percentages.
+  Rounded to a whole number, a profile with 0.6 % left at the default 1 %
+  floor was reported as `(1 % left, floor 1 %)`; it now reads
+  `(0.6 % left, floor 1 %)`. Whole values print as e.g. `15.0 %`; the floor
+  still prints as configured. `ccc which` already showed one decimal and is
+  unchanged.
+
 ## 0.7.0 — 2026-12-05
 
 - **Fixed: Claude Code's account dialog and agent view broke `ccc` sessions.**

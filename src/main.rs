@@ -2537,7 +2537,7 @@ mod tests {
                     score: 0.0,
                     usable: false,
                     reason: Some(
-                        "the 5-hour window is at or below its floor (0 % left, floor 1 %)".into(),
+                        "the 5-hour window is at or below its floor (0.1 % left, floor 1 %)".into(),
                     ),
                     out: Some(select::Out::FiveHourFloor),
                     notes: Vec::new(),

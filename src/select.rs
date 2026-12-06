@@ -885,7 +885,7 @@ fn eligible(
         return Err((
             Out::FiveHourFloor,
             format!(
-                "the 5-hour window is at or below its floor ({:.0} % left, floor {} %)",
+                "the 5-hour window is at or below its floor ({:.1} % left, floor {} %)",
                 100.0 - f.util5,
                 f.floor
             ),
@@ -1397,7 +1397,12 @@ mod tests {
             ),
             (
                 profile("a", 99.5, 0.0, None),
-                "5-hour window is at or below its floor (0 % left, floor 1 %)",
+                "5-hour window is at or below its floor (0.5 % left, floor 1 %)",
+            ),
+            (
+                // 0.6 % left must not print as the 1 % floor it is below.
+                profile("a", 99.4, 0.0, None),
+                "5-hour window is at or below its floor (0.6 % left, floor 1 %)",
             ),
             (
                 ProfileUsage {
@@ -1768,7 +1773,7 @@ mod tests {
         assert!(!personal.usable);
         assert!(
             personal.reason.as_deref().unwrap()
-                == "the 5-hour window is at or below its floor (15 % left, floor 20 %)",
+                == "the 5-hour window is at or below its floor (15.0 % left, floor 20 %)",
             "{personal:?}"
         );
         let team = score_one(
