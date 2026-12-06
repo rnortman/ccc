@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-06
+
 - **An API key is now spent before the Fable reserve.** For non-Fable work,
   `ccc` holds back the general quota each profile's Fable bucket will need.
   When that zeroed every profile, `ccc` used to score them again without the
