@@ -7800,7 +7800,11 @@ mod tests {
         for var in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] {
             assert!(!inv.env_remove.iter().any(|v| v == var), "{inv:?}");
         }
-        for var in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"] {
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_ENTRYPOINT",
+        ] {
             assert!(inv.env_remove.iter().any(|v| v == var), "{inv:?}");
         }
     }

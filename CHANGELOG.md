@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.8.0 — 2026-12-06
+
+- **`ccc run` and `ccc resume` sessions identify themselves as `ccc`.**
+  Claude Code records which client started each session and reports it with
+  its requests. It labels every `-p` session `sdk-cli`, whether the label is
+  unset or inherited as `cli`, so ccc's one-shot sessions were
+  indistinguishable from `claude -p` run by hand.
+  Their Claude children now run with `CLAUDE_CODE_ENTRYPOINT=ccc`, overriding
+  any inherited value. With that label Claude Code would make one extra
+  background request per run to generate a session title, so they also get
+  `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`. `ccc launch` keeps Claude Code's
+  own `cli` label and its terminal and session titles: it now removes
+  `CLAUDE_CODE_ENTRYPOINT` from the child's environment, so a launch started
+  from inside a `claude -p` session is no longer labelled `sdk-cli`.
+
 - **The "5-hour window is at or below its floor" reason now shows one
   decimal place.** claude-usage-mqtt (the daemon that supplies `ccc` with
   usage readings) now passes on the usage endpoint's fractional percentages.

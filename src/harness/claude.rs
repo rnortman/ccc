@@ -58,6 +58,21 @@ const DISABLE_VARS: [&str; 2] = [
     "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG",
     "CLAUDE_CODE_DISABLE_AGENT_VIEW",
 ];
+/// The client label Claude Code records as each session's `entrypoint` and
+/// sends as `cc_entrypoint` (semantics checked against Claude Code 2.1.337).
+/// A child inherits its parent's value: `cli` from an interactive parent,
+/// `sdk-cli` from a `-p` one. Every one-shot child gets [`ENTRYPOINT`],
+/// overwriting the inherited value, so its traffic is labelled as ccc's.
+/// Every interactive child has the variable removed, so Claude Code labels
+/// it `cli` itself rather than inheriting `sdk-cli` from a `-p` parent.
+const ENTRYPOINT_VAR: &str = "CLAUDE_CODE_ENTRYPOINT";
+const ENTRYPOINT: &str = "ccc";
+/// Set to `1` in every one-shot child (semantics checked against Claude Code
+/// 2.1.337): under `-p` with a non-default [`ENTRYPOINT_VAR`] label Claude
+/// Code makes an extra background request to generate a session title,
+/// which this skips. Interactive children keep it, since it also turns off
+/// the terminal title and session-picker title a human reads.
+const TERMINAL_TITLE_VAR: &str = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
 
 /// The native field `parse` writes with the process's cost in USD: the sum
 /// of the costs its `result` events state, or `null` when none states one.
@@ -435,6 +450,12 @@ fn build(r: &Resolved, c: &Common, d: &ClaudeDriver) -> Result<Invocation> {
         None => env_remove.push(PROMPT_CACHE_TTL_VAR.into()),
     }
     env_set.extend(DISABLE_VARS.map(|var| (var.into(), "1".into())));
+    if one_shot {
+        env_set.push((ENTRYPOINT_VAR.into(), ENTRYPOINT.into()));
+        env_set.push((TERMINAL_TITLE_VAR.into(), "1".into()));
+    } else {
+        env_remove.push(ENTRYPOINT_VAR.into());
+    }
 
     Ok(Invocation {
         program: binary_in(d.env, "CCC_CLAUDE_BIN", "claude"),
@@ -1065,6 +1086,69 @@ mod tests {
     }
 
     #[test]
+    fn one_shots_are_labelled_ccc_and_launches_drop_an_inherited_label() {
+        let dir = TempDir::new("claude-entrypoint");
+        dir.write_file("team03.token", "sk-ant-oat-secret\n", 0o600);
+        dir.write_file("team.key", "sk-ant-api-secret\n", 0o600);
+        let token = Account {
+            profile: "team03".into(),
+            auth: ClaudeAuth::Token,
+            token_dir: dir.path().to_path_buf(),
+            profiles_dir: PathBuf::from("/nope"),
+            key_file: None,
+        };
+        let config_dir = Account {
+            profile: "personal".into(),
+            auth: ClaudeAuth::ConfigDir,
+            token_dir: PathBuf::from("/tokens"),
+            profiles_dir: PathBuf::from("/profiles"),
+            key_file: None,
+        };
+        let key = Account::for_key(&key_config(&dir), "team", &env(&[])).unwrap();
+
+        // The values an interactive and a `-p` parent export, and an
+        // inherited `0` title var: a set-if-absent `build` would keep them in
+        // a one-shot, and a `build` that leaves the label alone would pass
+        // `sdk-cli` to a launch.
+        for inherited in ["cli", "sdk-cli"] {
+            let e = env(&[(ENTRYPOINT_VAR, inherited), (TERMINAL_TITLE_VAR, "0")]);
+            for account in [
+                Some(token.clone()),
+                Some(config_dir.clone()),
+                Some(key.clone()),
+                None,
+            ] {
+                for (mode, is_one_shot) in [
+                    (run_mode(), true),
+                    (one_shot(resumed("9f22dd1b", false)), true),
+                    (interactive("/ccc", Origin::Fresh), false),
+                    (interactive("/ccc", resumed("9f22dd1b", false)), false),
+                    (interactive("/ccc", resumed("9f22dd1b", true)), false),
+                ] {
+                    let label = format!(
+                        "{inherited} {:?} {mode:?}",
+                        account.as_ref().map(|a| a.auth)
+                    );
+                    let mut d = driver(&e);
+                    d.account = account.clone();
+                    let i = d.build(&resolved(), &common(mode)).unwrap();
+                    let removed = |var| i.env_remove.iter().any(|k| k == var);
+                    if is_one_shot {
+                        assert_eq!(i.env_values(ENTRYPOINT_VAR), [ENTRYPOINT], "{label}");
+                        assert!(!removed(ENTRYPOINT_VAR), "{label}");
+                        assert_eq!(i.env_values(TERMINAL_TITLE_VAR), ["1"], "{label}");
+                    } else {
+                        assert!(i.env_values(ENTRYPOINT_VAR).is_empty(), "{label}");
+                        assert!(removed(ENTRYPOINT_VAR), "{label}");
+                        assert!(i.env_values(TERMINAL_TITLE_VAR).is_empty(), "{label}");
+                    }
+                    assert!(!removed(TERMINAL_TITLE_VAR), "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn agent_without_tools_or_effort_omits_them() {
         let mut r = resolved();
         r.tools = None;
@@ -1113,6 +1197,8 @@ mod tests {
                 (BG_WAIT_CEILING_VAR.to_string(), "0".to_string()),
                 (DISABLE_VARS[0].to_string(), "1".to_string()),
                 (DISABLE_VARS[1].to_string(), "1".to_string()),
+                (ENTRYPOINT_VAR.to_string(), ENTRYPOINT.to_string()),
+                (TERMINAL_TITLE_VAR.to_string(), "1".to_string()),
             ]
         );
         assert!(i.env_remove.contains(&CONFIG_DIR_VAR.to_string()));
@@ -1146,6 +1232,8 @@ mod tests {
                     (BG_WAIT_CEILING_VAR.to_string(), "0".to_string()),
                     (DISABLE_VARS[0].to_string(), "1".to_string()),
                     (DISABLE_VARS[1].to_string(), "1".to_string()),
+                    (ENTRYPOINT_VAR.to_string(), ENTRYPOINT.to_string()),
+                    (TERMINAL_TITLE_VAR.to_string(), "1".to_string()),
                 ]
             );
             assert!(i.env_remove.contains(&var.to_string()), "{var}");
