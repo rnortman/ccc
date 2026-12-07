@@ -3624,6 +3624,22 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_spending_the_interactive_reserve_is_noted() {
+        let mut f = Fixture::new("selection-interactive-note");
+        f.token("team03");
+        f.cfg.claude.selection.interactive_reserve_profiles = vec!["team03".into()];
+        // 10 % general left, all of it held for interactive sessions; no key.
+        let usage = || report(vec![snapshot(f.now, "team03", 0.0, 90.0)]);
+        let ctx = f.ctx(&usage);
+        let selected = select_account(&ctx, &resolved(), &(ctx.usage)()).unwrap();
+        assert_eq!(selected.account.profile, "team03");
+        assert_eq!(
+            selected.notes[1..],
+            ["no profile has general quota beyond the interactive reserve; team03 spends into it"]
+        );
+    }
+
+    #[test]
     fn drive_records_spawn_and_injects_both_lineage_variables() {
         let mut f = Fixture::new("lineage-spawn");
         f.token("team03");

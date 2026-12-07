@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- **New: an interactive reserve, so you can still start `ccc launch` when
+  quota runs low.** An interactive session (`ccc launch`) cannot run on an API
+  key, so once every account's general weekly quota was used up, subagents
+  carried on on a key but there was no account left to launch the root
+  session on. You can now hold back part of one account's general quota for
+  interactive use:
+
+  ```toml
+  [claude.selection]
+  interactive_reserve_profiles = ["work", "personal"]   # default []: off
+  interactive_reserve_pct = 15.0                        # default 15, > 0 and <= 100
+  ```
+
+  Of the listed accounts, the one whose weekly general quota resets furthest
+  in the future holds the reserve; if it has less left than the reserve, the
+  next one holds the rest. When another listed account resets, it takes over,
+  so the old holder's reserved quota can be used before it resets. Automatic
+  account selection leaves the reserve alone: a one-shot turn (`ccc run`,
+  subagents) uses an in-budget API key first, and only when no key can take
+  the turn does it spend the reserve; a launch spends it only when no other
+  account has quota. To run on the reserve on purpose, launch with
+  `ccc launch --profile <holder>`. Fable work never uses the reserved part.
+
+  `ccc which` shows who holds the reserve and when that may change, e.g.
+  `interactive reserve: work holds 15.0 % of general (real general reset
+  …)`, or `interactive reserve: nothing held`; `--json` has the same as a
+  top-level `interactive_reserve` array. With the list empty (the default),
+  selection is unchanged.
+
+  Details: the reserve is spent by a new selection stage,
+  `interactive-reserve`, that always runs after every stage in `stage_order`
+  and may not be named there (such a config is refused at load);
+  `ccc which --json`'s `stage` can now be `interactive-reserve`. Turns that
+  spend the reserve note `no profile has general quota beyond the interactive
+  reserve; <profile> spends into it`, and an account the reserve alone ruled
+  out reads `general quota is held for interactive sessions`. The reserve is
+  soft: with no usage data, or when nothing else is usable, the last-resort
+  fallback can still pick a holder; listing the reserve accounts late in
+  `[claude] profiles` keeps the no-data fallback off them.
+
 ## 0.9.0 — 2026-12-06
 
 - **An API key is now spent before the Fable reserve.** For non-Fable work,

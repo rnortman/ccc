@@ -624,8 +624,15 @@ pub struct SelectionConfig {
     pub fable_general_ratio: f64,
     pub reserve_general_for_fable: bool,
     /// The order in which selection's stages supply an account. Validated to
-    /// name every [`Stage`] once with [`Stage::Quota`] first.
+    /// name quota, api-key and fable-reserve once each with [`Stage::Quota`]
+    /// first; [`Stage::InteractiveReserve`] always comes after them.
     pub stage_order: Vec<Stage>,
+    /// The profiles that may hold the interactive reserve, in tie-break
+    /// order. Empty turns the reserve off.
+    pub interactive_reserve_profiles: Vec<String>,
+    /// How much general quota the interactive reserve holds, in percentage
+    /// points of one account's general weekly bucket.
+    pub interactive_reserve_pct: f64,
     pub mqtt_quiesce_ms: u64,
     pub mqtt_timeout_ms: u64,
     /// `[claude.selection.profile.<name>]`: per-profile overrides of the
@@ -723,6 +730,7 @@ impl Default for SelectionConfig {
         const FABLE_GENERAL_RATIO: f64 = 0.5;
         const MQTT_QUIESCE_MS: u64 = 1500;
         const MQTT_TIMEOUT_MS: u64 = 8000;
+        const INTERACTIVE_RESERVE_PCT: f64 = 15.0;
 
         SelectionConfig {
             five_hour_floor_pct: FIVE_HOUR_FLOOR_PCT,
@@ -735,6 +743,8 @@ impl Default for SelectionConfig {
             fable_general_ratio: FABLE_GENERAL_RATIO,
             reserve_general_for_fable: true,
             stage_order: vec![Stage::Quota, Stage::ApiKey, Stage::FableReserve],
+            interactive_reserve_profiles: Vec::new(),
+            interactive_reserve_pct: INTERACTIVE_RESERVE_PCT,
             mqtt_quiesce_ms: MQTT_QUIESCE_MS,
             mqtt_timeout_ms: MQTT_TIMEOUT_MS,
             profile: BTreeMap::new(),
@@ -776,6 +786,11 @@ impl SelectionConfig {
                 self.mqtt_timeout_ms
             );
         }
+        if self.stage_order.contains(&Stage::InteractiveReserve) {
+            anyhow::bail!(
+                "[claude.selection] stage_order must not name interactive-reserve: that stage always comes last"
+            );
+        }
         let all = [Stage::Quota, Stage::ApiKey, Stage::FableReserve];
         if self.stage_order.len() != all.len() || !all.iter().all(|s| self.stage_order.contains(s))
         {
@@ -788,6 +803,23 @@ impl SelectionConfig {
             anyhow::bail!(
                 "[claude.selection] stage_order must start with quota: a key is not spent while a profile has quota outside the Fable reserve (got {})",
                 Stage::list(&self.stage_order)
+            );
+        }
+        let pct = self.interactive_reserve_pct;
+        if !pct.is_finite() || pct <= 0.0 || pct > 100.0 {
+            anyhow::bail!(
+                "[claude.selection] interactive_reserve_pct must be greater than 0 and at most 100 (got {pct})"
+            );
+        }
+        let list = &self.interactive_reserve_profiles;
+        if let Some((i, name)) = list
+            .iter()
+            .enumerate()
+            .find(|(i, name)| list[..*i].contains(name))
+        {
+            anyhow::bail!(
+                "[claude.selection] interactive_reserve_profiles names {name:?} twice (entry {})",
+                i + 1
             );
         }
         Ok(())
@@ -806,6 +838,9 @@ pub enum Stage {
     /// A profile that scores above zero only once the Fable reserve is
     /// ignored.
     FableReserve,
+    /// A profile that scores above zero only once both reserves are ignored.
+    /// Always the last stage; never named in `stage_order`.
+    InteractiveReserve,
 }
 
 impl Stage {
@@ -814,6 +849,7 @@ impl Stage {
             Stage::Quota => "quota",
             Stage::ApiKey => "api-key",
             Stage::FableReserve => "fable-reserve",
+            Stage::InteractiveReserve => "interactive-reserve",
         }
     }
 
@@ -1192,6 +1228,19 @@ impl Config {
         {
             anyhow::bail!(
                 "[claude.selection.profile.{name}] names a profile that is not in [claude] profiles ({})",
+                self.claude.profiles.join(", ")
+            );
+        }
+        // A typo would silently leave the interactive reserve off.
+        if let Some(name) = self
+            .claude
+            .selection
+            .interactive_reserve_profiles
+            .iter()
+            .find(|name| !self.claude.profiles.contains(name))
+        {
+            anyhow::bail!(
+                "[claude.selection] interactive_reserve_profiles names {name:?}, which is not in [claude] profiles ({})",
                 self.claude.profiles.join(", ")
             );
         }
@@ -2673,6 +2722,72 @@ box_ro = [\"{entry}\"]
         let err = format!("{:#}", site_cfg(text).unwrap_err());
         assert!(err.contains("stage_order = "), "{err}");
         assert!(err.contains("unknown variant `reserve`"), "{err}");
+    }
+
+    #[test]
+    fn stage_order_refuses_the_interactive_reserve_with_its_own_message() {
+        for order in [
+            r#"["quota", "api-key", "interactive-reserve"]"#,
+            r#"["quota", "api-key", "fable-reserve", "interactive-reserve"]"#,
+        ] {
+            let text = format!("[claude.selection]\nstage_order = {order}\n");
+            let err = site_cfg(&text).unwrap_err().root_cause().to_string();
+            assert_eq!(
+                err,
+                "[claude.selection] stage_order must not name interactive-reserve: that stage always comes last",
+                "{order}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_interactive_reserve_is_off_by_default_and_holds_15_points() {
+        let sel = site_cfg("").unwrap().claude.selection;
+        assert!(sel.interactive_reserve_profiles.is_empty());
+        assert_eq!(sel.interactive_reserve_pct, 15.0);
+
+        let c = site_cfg(
+            "[claude]\nprofiles = [\"a\", \"b\", \"c\"]\n\n\
+             [claude.selection]\ninteractive_reserve_profiles = [\"c\", \"a\"]\ninteractive_reserve_pct = 100\n",
+        )
+        .unwrap();
+        let sel = &c.claude.selection;
+        assert_eq!(sel.interactive_reserve_profiles, ["c", "a"]);
+        assert_eq!(sel.interactive_reserve_pct, 100.0);
+
+        let c = site_cfg("[claude.selection]\ninteractive_reserve_pct = 7.5\n").unwrap();
+        assert_eq!(c.claude.selection.interactive_reserve_pct, 7.5);
+    }
+
+    #[test]
+    fn a_bad_interactive_reserve_is_refused_naming_the_key() {
+        for pct in ["0", "-1", "100.5", "nan"] {
+            let text = format!("[claude.selection]\ninteractive_reserve_pct = {pct}\n");
+            let err = site_cfg(&text).unwrap_err().root_cause().to_string();
+            assert!(
+                err.starts_with("[claude.selection] interactive_reserve_pct must be greater than 0 and at most 100"),
+                "{pct} gave {err}"
+            );
+        }
+
+        let cases = [
+            (
+                "[claude]\nprofiles = [\"a\", \"b\"]\n\n[claude.selection]\ninteractive_reserve_profiles = [\"a\", \"typo\"]\n",
+                "[claude.selection] interactive_reserve_profiles names \"typo\", which is not in [claude] profiles (a, b)",
+            ),
+            (
+                "[claude.selection]\ninteractive_reserve_profiles = [\"a\"]\n",
+                "[claude.selection] interactive_reserve_profiles names \"a\", which is not in [claude] profiles ()",
+            ),
+            (
+                "[claude]\nprofiles = [\"a\", \"b\"]\n\n[claude.selection]\ninteractive_reserve_profiles = [\"b\", \"a\", \"b\"]\n",
+                "[claude.selection] interactive_reserve_profiles names \"b\" twice (entry 3)",
+            ),
+        ];
+        for (text, expected) in cases {
+            let err = site_cfg(text).unwrap_err().root_cause().to_string();
+            assert_eq!(err, expected);
+        }
     }
 
     #[test]

@@ -322,6 +322,8 @@ fable_windows = ["7-day_fable*"]
 fable_general_ratio = 0.5   # 1% of the Fable bucket costs this much of the general one
 reserve_general_for_fable = true
 stage_order = ["quota", "api-key", "fable-reserve"]   # or ["quota", "fable-reserve", "api-key"]
+interactive_reserve_profiles = []   # profiles that may hold the interactive reserve; empty: off
+interactive_reserve_pct = 15.0      # points of one account's general bucket; > 0 and <= 100
 mqtt_quiesce_ms = 1500
 mqtt_timeout_ms = 8000      # bounds the whole read: connect, fetch, disconnect
 
@@ -522,17 +524,27 @@ gate5   = clamp(((100 - util5) - floor) / (knee - floor), 0, 1)
 hours_x = max(effective_reset_x - now, min_time_left_h)
 rate_x  = (100 - util_x) / hours_x
 
-fable model:  score = weight × gate5 × min(rate_f, rate_g / ratio)
-otherwise:    score = weight × gate5 × max(0, (100 - util_g) - ratio × (100 - util_f)) / hours_g
+hold_i  = the profile's interactive hold, points of general (see "Interactive reserve")
+rate_g' = max(0, (100 - util_g) - hold_i) / hours_g
+
+fable model:  score = weight × gate5 × min(rate_f, rate_g' / ratio)
+otherwise:    score = weight × gate5 × max(0, (100 - util_g) - ratio × (100 - util_f) - hold_i) / hours_g
+either:       score = 0 when hold_i > 0 and hold_i >= 100 - util_g
 
 tier    = 1 if gate5 == 1 and score > 0, else 2
-stages  = quota, then the rest of stage_order:
-          quota          a profile scoring > 0 with the Fable reserve in force
-          api-key        an API key that may be spent (see "API key accounts")
-          fable-reserve  a profile scoring > 0 once the reserve is ignored
+stages  = quota, then the rest of stage_order, then interactive-reserve:
+          quota                a profile scoring > 0 with both reserves in force
+          api-key              an API key that may be spent (see "API key accounts")
+          fable-reserve        a profile scoring > 0 once the Fable reserve is ignored
+          interactive-reserve  a profile scoring > 0 once both reserves are ignored
 winner  = the first stage with a member; within a profile stage, lowest tier,
           then highest score, then earliest in profiles
 ```
+
+`hold_i` is 0 for a profile holding no interactive reserve, and for every
+profile while the feature is off; the last line is the bar, which zeroes a
+holder whose whole general remainder is held, for every model and whatever
+`fable_general_ratio` says, 0 included.
 
 `floor` and `knee` are percent of the 5-hour window *remaining*, so
 `util5 = 100 - remaining`; each profile uses its own
@@ -555,11 +567,16 @@ Either way the reserve is spent only for non-Fable work, only with
 `reserve_general_for_fable = true`, and only on a profile that scores above
 zero without it; its rows carry the note `scored without the Fable reserve (it
 zeroed every candidate)`, and `ccc which` and the spawn record add `no profile
-has general quota beyond the Fable reserve; <profile> spends into it`. A row
+has general quota beyond the Fable reserve; <profile> spends into it`. The
+`fable-reserve` stage releases the Fable reserve only: the interactive reserve
+stays held through it, and is spent only in the `interactive-reserve` stage,
+which always comes after every stage in `stage_order` and may not be named in
+it (see "Interactive reserve"). A row
 the reserve alone zeroed says `general quota is held for Fable` where another
 zero row says `weekly score is zero`; `ccc which --json` names the stage that
 supplied the account in its top-level `stage` (`quota`, `api-key`,
-`fable-reserve`, or `null` when none did and the last resort below chose).
+`fable-reserve`, `interactive-reserve`, or `null` when none did and the last
+resort below chose).
 When no stage supplies an account, the best usable profile takes the turn,
 else preference order does. A profile is excluded outright when it carries an
 exhausted flag for a bucket the model draws on (see "Usage limits"), its auth
@@ -613,7 +630,89 @@ something on the candidate's row (`weight 1.5`, `general reset moved 36 h
 earlier, to <time>`, `weekly_reset_at <time> not applied to the Fable bucket:
 …`, each with ` (by_model rule <n>)` when a rule set it), and its `--json`
 adds each candidate's `weight` and effective resets `resets_g`/`resets_f`.
-`--profile` bypasses selection, and with it the knobs.
+`--profile` bypasses selection, and with it the knobs. The knobs do not
+change which account holds the interactive reserve: the weekly-reset override
+does not move the reset its fill orders by.
+
+### Interactive reserve
+
+A `ccc launch` never runs on an API key, so once every subscription's general
+bucket is spent, subagents carry on on a key while a root interactive session
+has nothing left to run on. The interactive reserve holds a slice of general
+quota back from automatic selection so that such a session can still be
+launched:
+
+```toml
+[claude.selection]
+interactive_reserve_profiles = ["work", "personal"]   # default []: off
+interactive_reserve_pct = 15.0                        # default 15; > 0 and <= 100
+```
+
+Every name must be in `[claude] profiles`, once; a `pct` outside `(0, 100]`
+is refused. The percentage is points of each account's own general bucket, as
+everywhere in selection, so on accounts of different sizes a spill (below)
+moves points, not equal amounts of work.
+
+**Who holds it.** At each selection, a listed profile is a possible holder
+when it is a candidate (credentialed, not set aside after a usage limit), its
+reading has auth `ok` and is neither stale nor carried forward, it publishes a
+general window below 100 %, and it has no `general` exhausted flag. Its
+5-hour window and its Fable bucket play no part, so the holds are the same for
+every model. The holders are ordered by the general bucket's real reset,
+farthest first — the published reset, before any weekly-reset override, or
+now + 168 h for a window published without one — ties in list order. Walking
+that order, each holds as much as it has left, up to what is still needed, so
+the whole reserve sits on one account whenever one has that much left, and
+spills to the next only for what it lacks. When another listed account
+resets, it becomes the farthest and takes the hold, and the old holder's slice
+goes back to ordinary selection before its own reset. Automatic selection
+never spends a holder below its hold, so when the holder is spent below it —
+by a `--profile` session — the next account holds the rest.
+
+**What a hold does.** The hold comes off the holder's general remainder in
+its score, for every model and in every stage but the last (see the formula
+in "Account selection"). Fable work never draws on the held part: a holder
+whose whole remainder is held scores 0 for a Fable model too, whatever
+`fable_general_ratio` says, its Fable quota notwithstanding. Such a row reads
+`general quota is held for interactive sessions`, and a key note names it the
+same way. The `interactive-reserve` stage, last, scores again with both
+reserves released; its rows carry `scored without the interactive reserve (no
+other stage supplied an account)`, and `ccc which` and the spawn record add
+`no profile has general quota beyond the interactive reserve; <profile> spends
+into it`. So a subagent turn reaches the reserve only when no key can take
+it, and a plain `ccc launch`, which never considers keys, reaches it only when
+no other account has quota for it.
+
+**Spending it on purpose.** `--profile` bypasses selection and with it the
+hold: `ccc launch --profile <holder>` is how a session runs on the reserve
+while other accounts still have quota. `ccc which` names the holder, after
+the candidate table:
+
+```
+interactive reserve: work holds 15.0 % of general (real general reset 2026-12-10T08:00:00Z)
+```
+
+with holders joined by `; ` in fill order, or `interactive reserve: nothing
+held` when nothing is held. The candidate table gives each listed profile's
+reason, and stderr names a listed profile with no credential. There is no
+line with the feature off. `--json` carries the same as a top-level `interactive_reserve`,
+an array of `{"profile", "held_pct", "real_resets_g"}` in fill order (`[]`
+when nothing is held or the feature is off). `real general reset` and
+`real_resets_g` are the published reset, unlike a candidate's `resets_g` and
+its `general reset moved …` note, which are the reset after the weekly-reset
+override; they say when the hold will move, which is when the account to pass
+to `--profile` changes. A holder whose general window was published without a
+reset reads `(no published general reset)` in the line and `null` in
+`real_resets_g`. `ccc which` previews a one-shot turn, but the holds do
+not depend on keys, so the line holds for a launch too.
+
+**It is soft.** When even the `interactive-reserve` stage finds nobody above
+zero, the last resort still takes the best usable profile, and with the usage
+data unavailable the fallback takes the first unflagged profile in `profiles`
+order, which can be a holder: nothing is known of the holds without data.
+Listing the reserve accounts late in `profiles` keeps that fallback off them.
+A turn already running can carry a holder below its hold; the next selection
+moves the shortfall to the next listed account.
 
 A missing 5-hour window is an unspent one: every account has that window. A
 missing weekly window is a bucket the account does not have — an entitled
@@ -788,7 +887,11 @@ force. A profile whose general remainder is all held for Fable cannot take
 it (`general quota is held for Fable`); with
 `stage_order = ["quota", "fable-reserve", "api-key"]` such a profile spends
 the reserve first, as before, and the key is considered only when no profile
-is usable with a score above zero even without the reserve. Being set
+is usable with a score above zero even without the reserve. A profile whose
+general remainder is all held for interactive sessions cannot take it either
+(`general quota is held for interactive sessions`), and under either
+`stage_order` the key is tried before that reserve is spent (see
+"Interactive reserve"). Being set
 aside after a usage limit, having no credential, an exhausted flag for a
 bucket the model draws on, a spent weekly bucket, the 5-hour floor, and a
 stale, carried-forward or missing reading all mean a profile cannot take it.
@@ -845,8 +948,9 @@ session never raises the exhausted flag: a refusal for spend shows in the
 session itself. `--force-unbudgeted` needs `--profile`, and with a profile
 that is not a key it is exit 2 (`--force-unbudgeted applies only to an API
 key account; <name> is not one`). Selection for a launch never considers
-keys. With `[claude] profiles` empty there is no selection, so a key is used
-only through `--profile`.
+keys, and reaches the interactive reserve after the Fable reserve. With
+`[claude] profiles` empty there is no selection, so a key is used only
+through `--profile`.
 
 `ccc which <type>` prints one line per key under the candidate table, in name
 order — the key's weight when it is not 1 (`api-key team weight 2: …`, with

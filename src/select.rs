@@ -9,11 +9,18 @@
 //! A missing weekly window is a bucket the account does not have, and a model
 //! that spends that bucket cannot use the account.
 //!
+//! The interactive reserve holds `interactive_reserve_pct` points of general
+//! quota on the listed profiles with the farthest real general reset, for
+//! sessions at the terminal: a profile whose whole general remainder is held
+//! scores zero for every model.
+//!
 //! Accounts are taken by stage, in `[claude.selection] stage_order`: `quota`
-//! (a profile scoring above zero with the Fable reserve in force), `api-key`
-//! (an API key that may be spent) and `fable-reserve` (a profile scoring above
-//! zero once the reserve is ignored). When no stage supplies one, the best
-//! usable profile, else preference order, takes the turn.
+//! (a profile scoring above zero with both reserves in force), `api-key` (an
+//! API key that may be spent) and `fable-reserve` (a profile scoring above
+//! zero once the Fable reserve is ignored), then always `interactive-reserve`
+//! (a profile scoring above zero once both reserves are ignored). When no
+//! stage supplies one, the best usable profile, else preference order, takes
+//! the turn.
 //!
 //! Within the `quota` and `fable-reserve` stages candidates rank by tier before
 //! score: an account above its 5-hour knee with a positive score (tier 1)
@@ -72,10 +79,9 @@ pub struct Scored {
     pub weight: f64,
     pub gate5: f64,
     pub score: f64,
-    /// The Fable reserve, and nothing else, zeroed this profile's weekly
-    /// term: the reserve was applied, the general bucket is not spent, and
-    /// what it has left is all held for Fable.
-    pub held_for_fable: bool,
+    /// The hold that zeroed this profile's weekly term, when its general
+    /// bucket is not spent: the one whose release would help first.
+    pub held: Option<Hold>,
     pub usable: bool,
     /// Why this profile is unusable; always `None` for a candidate.
     pub reason: Option<String>,
@@ -108,8 +114,16 @@ impl Scored {
         match self.candidate_tier() {
             1 => None,
             _ if self.gate5 < 1.0 => Some("in the 5-hour ramp"),
-            _ if self.held_for_fable => Some(HELD_FOR_FABLE),
-            _ => Some("weekly score is zero"),
+            _ => Some(self.zero_reason()),
+        }
+    }
+
+    /// Why this profile's weekly score is zero, as a phrase.
+    fn zero_reason(&self) -> &'static str {
+        match self.held {
+            Some(Hold::Interactive) => HELD_FOR_INTERACTIVE,
+            Some(Hold::Fable) => HELD_FOR_FABLE,
+            None => "weekly score is zero",
         }
     }
 
@@ -121,6 +135,89 @@ impl Scored {
 
 /// Why a profile the Fable reserve zeroed scores zero.
 const HELD_FOR_FABLE: &str = "general quota is held for Fable";
+
+/// Why a profile the interactive reserve zeroed scores zero.
+const HELD_FOR_INTERACTIVE: &str = "general quota is held for interactive sessions";
+
+/// A hold that can zero a profile's weekly term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// General quota held back for the Fable bucket's remainder.
+    Fable,
+    /// General quota held back for interactive sessions.
+    Interactive,
+}
+
+/// Which holds a scoring pass applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holds {
+    /// Hold general quota back for the Fable bucket's remainder.
+    pub fable: bool,
+    /// Hold each profile's share of the interactive reserve.
+    pub interactive: bool,
+}
+
+/// One profile's share of the interactive reserve for one selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReserveHold {
+    pub profile: String,
+    /// Percentage points of the profile's general weekly bucket held.
+    pub held_pct: f64,
+    /// The general bucket's reset as published, before any weekly-reset
+    /// override; `None` for a window published without one.
+    pub real_reset: Option<Timestamp>,
+}
+
+/// The interactive reserve for one selection: each listed profile that is in
+/// `candidates` and has a fresh, readable general bucket below 100 % with no
+/// `general` flag in force, farthest real reset first (a window without one
+/// as `now + 168 h`; ties in list order), holds what it has left of what the
+/// earlier ones lacked, until `interactive_reserve_pct` points are held. Empty
+/// without a report.
+pub fn interactive_holds(
+    sel: &SelectionConfig,
+    report: Option<&UsageReport>,
+    flags: &BTreeMap<String, ProfileFlags>,
+    candidates: &[String],
+    now: Timestamp,
+) -> Vec<ReserveHold> {
+    let Some(report) = report else {
+        return Vec::new();
+    };
+    let mut eligible: Vec<(&String, f64, Timestamp, Option<Timestamp>)> = sel
+        .interactive_reserve_profiles
+        .iter()
+        .filter(|p| candidates.contains(p))
+        .filter(|p| {
+            flags
+                .get(*p)
+                .is_none_or(|f| f.get(limits::GENERAL).is_none())
+        })
+        .filter_map(|p| {
+            let usage = report.profile(p)?;
+            readable(sel, usage, now).ok()?;
+            let (w, order) = general_window(sel, usage, now)?;
+            (w.utilization < 100.0).then_some((p, w.utilization, order, w.resets_at))
+        })
+        .collect();
+    // A stable sort keeps list order among equal resets.
+    eligible.sort_by_key(|e| std::cmp::Reverse(e.2));
+    let mut need = sel.interactive_reserve_pct;
+    let mut holds = Vec::new();
+    for (profile, util, _, real_reset) in eligible {
+        if need <= 0.0 {
+            break;
+        }
+        let held_pct = (100.0 - util).min(need);
+        need -= held_pct;
+        holds.push(ReserveHold {
+            profile: profile.clone(),
+            held_pct,
+            real_reset,
+        });
+    }
+    holds
+}
 
 /// Why a scored profile is unusable, as a type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -215,15 +312,18 @@ impl Choice {
         Some(format!("{} chosen from tier 2: {reason}", winner.profile))
     }
 
-    /// Says that the chosen profile spends the Fable reserve; `None` unless
-    /// the `fable-reserve` stage supplied it.
+    /// Says that the chosen profile spends a reserve; `None` unless the
+    /// `fable-reserve` or `interactive-reserve` stage supplied it.
     pub fn stage_note(&self) -> Option<String> {
-        (self.stage == Some(Stage::FableReserve)).then(|| {
-            format!(
-                "no profile has general quota beyond the Fable reserve; {} spends into it",
-                self.account.profile
-            )
-        })
+        let reserve = match self.stage? {
+            Stage::FableReserve => "the Fable reserve",
+            Stage::InteractiveReserve => "the interactive reserve",
+            Stage::Quota | Stage::ApiKey => return None,
+        };
+        Some(format!(
+            "no profile has general quota beyond {reserve}; {} spends into it",
+            self.account.profile
+        ))
     }
 }
 
@@ -286,13 +386,18 @@ pub struct Choice {
     /// The stage that supplied the account; `None` for the last resort and
     /// for a degraded choice.
     pub stage: Option<Stage>,
+    /// The interactive reserve of this selection, in fill order; `None` when
+    /// `interactive_reserve_profiles` is empty.
+    pub holds: Option<Vec<ReserveHold>>,
 }
 
 /// Pick the account for a Claude run: drop profiles with no local credential,
 /// score the rest against the retained usage and their exhausted flags, and
 /// walk the stages: the best profile scoring above zero with the Fable reserve
-/// in force, then the `api-key` and `fable-reserve` stages in
-/// `[claude.selection] stage_order`. When no stage supplies an account, the
+/// and the interactive reserve in force, then the `api-key` and
+/// `fable-reserve` stages in `[claude.selection] stage_order` (the latter
+/// keeping the interactive reserve), then `interactive-reserve`, which
+/// releases both. When no stage supplies an account, the
 /// best usable profile takes the run, else, when usage data is unavailable
 /// and some candidate has no flag in force for the model, preference order
 /// does.
@@ -359,13 +464,15 @@ pub fn choose(
     };
 
     let sel = &claude.selection;
+    let holds = interactive_holds(sel, report, flags, &names, now);
+    let reported_holds = || (!sel.interactive_reserve_profiles.is_empty()).then(|| holds.clone());
     let unscored_reason = degraded.clone().unwrap_or_default();
-    let score = |reserve: bool| -> Vec<Scored> {
+    let score = |pass: Holds| -> Vec<Scored> {
         if names.is_empty() {
             return Vec::new();
         }
         match report {
-            Some(r) => score_flagged(sel, tuning, &names, r, model, now, flags, reserve),
+            Some(r) => score_flagged(sel, tuning, &names, r, model, now, flags, pass, &holds),
             None => {
                 let reason = &unscored_reason;
                 names
@@ -388,8 +495,11 @@ pub fn choose(
     };
     let keys_ineligible = !keys.eligible || claude.api_keys.is_empty();
 
-    // `quota`: a profile scoring above zero with the reserve in force.
-    let mut scored = score(sel.reserve_general_for_fable);
+    // `quota`: a profile scoring above zero with both reserves in force.
+    let mut scored = score(Holds {
+        fable: sel.reserve_general_for_fable,
+        interactive: true,
+    });
     let mut won = positive_best(&scored).map(|p| (p, Stage::Quota));
     let mut decision = None;
     let mut key_notes = Vec::new();
@@ -401,6 +511,9 @@ pub fn choose(
         }
         match stage {
             Stage::Quota => unreachable!("quota is taken before the walk"),
+            Stage::InteractiveReserve => {
+                unreachable!("config validation keeps interactive-reserve out of stage_order")
+            }
             Stage::ApiKey => {
                 // TODO(api-key-priority-over-quota): keys never outrank a profile with quota; see TODO.md.
                 let d = if keys_ineligible {
@@ -461,6 +574,7 @@ pub fn choose(
                         keys: d,
                         key_notes,
                         stage: Some(Stage::ApiKey),
+                        holds: reported_holds(),
                     });
                 }
                 decision = Some(d);
@@ -474,11 +588,27 @@ pub fn choose(
                     && sel.reserve_general_for_fable
                     && scored.iter().any(|s| s.usable);
                 if applies {
-                    scored = score(false);
+                    scored = score(Holds {
+                        fable: false,
+                        interactive: true,
+                    });
                     won = positive_best(&scored).map(|p| (p, Stage::FableReserve));
                 }
             }
         }
+    }
+    // `interactive-reserve`, always last: the interactive reserve held back
+    // quota the scores did not show, and nothing else supplied an account.
+    let applies = won.is_none()
+        && report.is_some()
+        && holds.iter().any(|h| h.held_pct > 0.0)
+        && scored.iter().any(|s| s.usable);
+    if applies {
+        scored = score(Holds {
+            fable: false,
+            interactive: false,
+        });
+        won = positive_best(&scored).map(|p| (p, Stage::InteractiveReserve));
     }
     // The `api-key` stage was not reached: a profile won first.
     let decision = decision.unwrap_or(if keys_ineligible {
@@ -541,6 +671,7 @@ pub fn choose(
         keys: decision,
         key_notes,
         stage,
+        holds: reported_holds(),
     })
 }
 
@@ -558,8 +689,7 @@ fn positive_best(scored: &[Scored]) -> Option<String> {
 fn profile_state(s: &Scored) -> String {
     match &s.reason {
         Some(reason) => reason.clone(),
-        None if s.held_for_fable => HELD_FOR_FABLE.to_string(),
-        None => "weekly score is zero".to_string(),
+        None => s.zero_reason().to_string(),
     }
 }
 
@@ -705,7 +835,8 @@ pub fn key_rows(
         .collect()
 }
 
-/// [`score_flagged`] with no flag in force and the configured reserve.
+/// [`score_flagged`] with no flag in force, the configured Fable reserve and
+/// the interactive reserve computed for `profiles`.
 #[cfg(test)]
 pub fn score_all(
     sel: &SelectionConfig,
@@ -715,6 +846,8 @@ pub fn score_all(
     model: &str,
     now: Timestamp,
 ) -> Vec<Scored> {
+    let flags = BTreeMap::new();
+    let holds = interactive_holds(sel, Some(report), &flags, profiles, now);
     score_flagged(
         sel,
         tuning,
@@ -722,8 +855,12 @@ pub fn score_all(
         report,
         model,
         now,
-        &BTreeMap::new(),
-        sel.reserve_general_for_fable,
+        &flags,
+        Holds {
+            fable: sel.reserve_general_for_fable,
+            interactive: true,
+        },
+        &holds,
     )
 }
 
@@ -731,11 +868,18 @@ pub fn score_all(
 /// configuration would apply.
 const WITHOUT_RESERVE: &str = "scored without the Fable reserve (it zeroed every candidate)";
 
+/// The note on every usable row of a pass that releases the interactive
+/// reserve.
+const WITHOUT_INTERACTIVE: &str =
+    "scored without the interactive reserve (no other stage supplied an account)";
+
 /// Score every candidate in one pass, a profile with a flag in force for the
-/// model unusable before its snapshot is looked at, holding the Fable reserve
-/// back when `reserve` is set, then note why each usable one below tier 1 is
-/// there. A pass for a non-Fable model with `reserve` off while
-/// `reserve_general_for_fable` is on notes that on every usable row first.
+/// model unusable before its snapshot is looked at, applying the holds `pass`
+/// names (the interactive one from `holds`), then note why each usable one
+/// below tier 1 is there. A pass for a non-Fable model without the Fable hold
+/// while `reserve_general_for_fable` is on notes that on every usable row
+/// first, then a pass without the interactive hold while something is held
+/// notes that.
 #[allow(clippy::too_many_arguments)]
 pub fn score_flagged(
     sel: &SelectionConfig,
@@ -745,14 +889,21 @@ pub fn score_flagged(
     model: &str,
     now: Timestamp,
     flags: &BTreeMap<String, ProfileFlags>,
-    reserve: bool,
+    pass: Holds,
+    holds: &[ReserveHold],
 ) -> Vec<Scored> {
     let fable = any_match(&sel.fable_models, model);
-    let mut scored = score_pass(sel, tuning, profiles, report, model, now, reserve, flags);
-    let unreserved = !fable && !reserve && sel.reserve_general_for_fable;
+    let mut scored = score_pass(
+        sel, tuning, profiles, report, model, now, pass, holds, flags,
+    );
+    let unreserved = !fable && !pass.fable && sel.reserve_general_for_fable;
+    let released = !pass.interactive && holds.iter().any(|h| h.held_pct > 0.0);
     for s in scored.iter_mut().filter(|s| s.usable) {
         if unreserved {
             s.notes.push(WITHOUT_RESERVE.into());
+        }
+        if released {
+            s.notes.push(WITHOUT_INTERACTIVE.into());
         }
         note_tier(s);
     }
@@ -775,10 +926,18 @@ fn score_pass(
     report: &UsageReport,
     model: &str,
     now: Timestamp,
-    reserve: bool,
+    pass: Holds,
+    holds: &[ReserveHold],
     flags: &BTreeMap<String, ProfileFlags>,
 ) -> Vec<Scored> {
     let fable = any_match(&sel.fable_models, model);
+    let hold_i = |profile: &str| {
+        holds
+            .iter()
+            .filter(|h| pass.interactive && h.profile == profile)
+            .map(|h| h.held_pct)
+            .sum::<f64>()
+    };
     profiles
         .iter()
         .map(
@@ -791,7 +950,9 @@ fn score_pass(
                     Out::NoSnapshot,
                     "no usage snapshot published".to_string(),
                 ),
-                (None, Some(usage)) => score_one(sel, tuning, model, usage, now, reserve),
+                (None, Some(usage)) => {
+                    score_one(sel, tuning, model, usage, now, pass.fable, hold_i(profile))
+                }
             },
         )
         .collect()
@@ -810,7 +971,7 @@ fn unscored(tuning: &Tuning, profile: &str, model: &str, out: Out, reason: Strin
         weight: tuning.priority(profile, model).weight,
         gate5: 0.0,
         score: 0.0,
-        held_for_fable: false,
+        held: None,
         usable: false,
         reason: Some(reason),
         out: Some(out),
@@ -818,13 +979,18 @@ fn unscored(tuning: &Tuning, profile: &str, model: &str, out: Out, reason: Strin
     }
 }
 
+/// One profile's score for `model`, holding back the Fable reserve when
+/// `fable_hold` is set and `hold_i` points of general quota for interactive
+/// sessions. A positive `hold_i` that covers the whole general remainder
+/// scores 0 for every model, whatever `fable_general_ratio`.
 fn score_one(
     sel: &SelectionConfig,
     tuning: &Tuning,
     model: &str,
     usage: &ProfileUsage,
     now: Timestamp,
-    reserve: bool,
+    fable_hold: bool,
+    hold_i: f64,
 ) -> Scored {
     let fable = any_match(&sel.fable_models, model);
     let f = features(sel, tuning, model, usage, now);
@@ -838,7 +1004,7 @@ fn score_one(
         weight: f.priority.weight,
         gate5: f.gate5,
         score: 0.0,
-        held_for_fable: false,
+        held: None,
         usable: false,
         reason: None,
         out: None,
@@ -855,9 +1021,26 @@ fn score_one(
     };
 
     let ratio = sel.fable_general_ratio;
+    let general = match spend {
+        Spend::Fable { general, .. } | Spend::General { general, .. } => general,
+    };
+    let remainder_g = 100.0 - general.util;
+    let barred = hold_i > 0.0 && remainder_g - hold_i <= 0.0;
     let unweighted = match spend {
+        _ if barred => {
+            // Releasing the interactive reserve helps only a profile with
+            // something left in every bucket the model draws on.
+            let fable_left = match spend {
+                Spend::Fable { fable, .. } => fable.util < 100.0,
+                Spend::General { .. } => true,
+            };
+            if general.util < 100.0 && fable_left {
+                out.held = Some(Hold::Interactive);
+            }
+            0.0
+        }
         Spend::Fable { general, fable } => {
-            let rate_g = (100.0 - general.util) / general.hours;
+            let rate_g = (remainder_g - hold_i).max(0.0) / general.hours;
             let rate_f = (100.0 - fable.util) / fable.hours;
             // Fable spends both buckets, so the binding constraint is whichever
             // runs out first, expressed in Fable-bucket units.
@@ -873,13 +1056,14 @@ fn score_one(
             reserve_against,
         } => {
             // An account with no Fable bucket has nothing to reserve for.
-            let reserve_for_fable = match (reserve, reserve_against) {
+            let reserve_for_fable = match (fable_hold, reserve_against) {
                 (true, Some(bucket_f)) => ratio * (100.0 - bucket_f.util),
                 _ => 0.0,
             };
-            let effective = (100.0 - general.util) - reserve_for_fable;
-            out.held_for_fable =
-                reserve_for_fable > 0.0 && effective <= 0.0 && general.util < 100.0;
+            let effective = remainder_g - reserve_for_fable - hold_i;
+            if reserve_for_fable > 0.0 && effective <= 0.0 && general.util < 100.0 {
+                out.held = Some(Hold::Fable);
+            }
             f.gate5 * effective.max(0.0) / general.hours
         }
     };
@@ -942,28 +1126,7 @@ fn eligible(
     f: &Features,
     fable: bool,
 ) -> Result<Spend, (Out, String)> {
-    if usage.auth != AuthState::Ok {
-        return Err((Out::Auth, format!("auth is {}", usage.auth.as_str())));
-    }
-    if let Some(why) = &usage.stale_reason {
-        // The daemon's text, which can quote an upstream error body, reaches
-        // the terminal through `ccc which` and the fallback diagnostic.
-        return Err((
-            Out::CarriedForward,
-            format!("the reading is carried forward ({})", sanitize(why)),
-        ));
-    }
-    let age = now.duration_since(usage.updated_at).as_secs_f64();
-    if age > sel.stale_grace_s as f64 {
-        return Err((
-            Out::Stale,
-            format!(
-                "the reading is {:.0} min old (grace {} s)",
-                age / 60.0,
-                sel.stale_grace_s
-            ),
-        ));
-    }
+    readable(sel, usage, now)?;
     if f.gate5 <= 0.0 {
         return Err((
             Out::FiveHourFloor,
@@ -996,6 +1159,54 @@ fn eligible(
     Ok(Spend::Fable { general, fable })
 }
 
+/// Whether the snapshot can be read at all: login `Ok`, not carried forward,
+/// and no older than `stale_grace_s`.
+fn readable(
+    sel: &SelectionConfig,
+    usage: &ProfileUsage,
+    now: Timestamp,
+) -> Result<(), (Out, String)> {
+    if usage.auth != AuthState::Ok {
+        return Err((Out::Auth, format!("auth is {}", usage.auth.as_str())));
+    }
+    if let Some(why) = &usage.stale_reason {
+        // The daemon's text, which can quote an upstream error body, reaches
+        // the terminal through `ccc which` and the fallback diagnostic.
+        return Err((
+            Out::CarriedForward,
+            format!("the reading is carried forward ({})", sanitize(why)),
+        ));
+    }
+    let age = now.duration_since(usage.updated_at).as_secs_f64();
+    if age > sel.stale_grace_s as f64 {
+        return Err((
+            Out::Stale,
+            format!(
+                "the reading is {:.0} min old (grace {} s)",
+                age / 60.0,
+                sel.stale_grace_s
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The tightest general weekly window and its reset: as published, or
+/// `now + 168 h` for a window published without one.
+fn general_window<'a>(
+    sel: &SelectionConfig,
+    usage: &'a ProfileUsage,
+    now: Timestamp,
+) -> Option<(&'a crate::usage::UsageWindow, Timestamp)> {
+    tightest(usage, &sel.general_windows).map(|w| (w, w.resets_at.unwrap_or(week_from(now))))
+}
+
+/// `now + 168 h`: the stand-in reset for a weekly window published without one.
+fn week_from(now: Timestamp) -> Timestamp {
+    now.checked_add(SignedDuration::from_hours(WEEK_HOURS))
+        .unwrap_or(now)
+}
+
 fn features(
     sel: &SelectionConfig,
     tuning: &Tuning,
@@ -1009,10 +1220,6 @@ fn features(
         .map(|w| w.utilization)
         .unwrap_or(0.0);
 
-    let fresh_week = now
-        .checked_add(SignedDuration::from_hours(WEEK_HOURS))
-        .unwrap_or(now);
-
     let priority = tuning.priority(&usage.profile, model);
     // The override moves each bucket's reset before the floor applies, so a
     // moved reset already past counts as `min_time_left_h`.
@@ -1020,10 +1227,9 @@ fn features(
     let effective =
         |reset: Timestamp, applied: Option<ResetApplied>| applied.map_or(reset, |a| a.effective());
 
-    let window_g = tightest(usage, &sel.general_windows);
-    // A weekly window the daemon published without a reset time still exists;
-    // the fallback clock only stands in for that gap.
-    let reset_g = window_g.and_then(|w| w.resets_at).unwrap_or(fresh_week);
+    let published_g = general_window(sel, usage, now);
+    let window_g = published_g.map(|(w, _)| w);
+    let reset_g = published_g.map_or_else(|| week_from(now), |(_, r)| r);
     let moved_g = window_g.and_then(|_| applied(reset_g));
     let general = window_g.map(|w| {
         let resets_at = effective(reset_g, moved_g);
@@ -1219,13 +1425,13 @@ mod tests {
         let mut sel = SelectionConfig::default();
         sel.fable_general_ratio = 0.0;
         let usage = profile("team03", 0.0, 99.0, Some(50.0));
-        let scored = score_one(&sel, &tun(), FABLE, &usage, now(), true);
+        let scored = score_one(&sel, &tun(), FABLE, &usage, now(), true, 0.0);
         assert!(scored.usable);
         assert!(scored.score.is_finite(), "{}", scored.score);
         let expected = (100.0 - 50.0) / 100.0;
         assert!((scored.score - expected).abs() < 1e-9, "{}", scored.score);
 
-        let plain = score_one(&sel, &tun(), OPUS, &usage, now(), true);
+        let plain = score_one(&sel, &tun(), OPUS, &usage, now(), true, 0.0);
         assert!(
             (plain.score - (100.0 - 99.0) / 100.0).abs() < 1e-9,
             "{}",
@@ -1250,9 +1456,9 @@ mod tests {
                 window("7-day_fable", 100.0, -1),
             ],
         };
-        let scored = score_one(&sel, &tun(), OPUS, &usage, now(), true);
+        let scored = score_one(&sel, &tun(), OPUS, &usage, now(), true, 0.0);
         assert!(scored.score.is_finite(), "{}", scored.score);
-        let fable = score_one(&sel, &tun(), FABLE, &usage, now(), true);
+        let fable = score_one(&sel, &tun(), FABLE, &usage, now(), true, 0.0);
         assert!(fable.score.is_finite(), "{}", fable.score);
     }
 
@@ -1369,19 +1575,19 @@ mod tests {
         let f = features(&sel, &tun(), "m", &usage, now());
         assert_eq!(f.util5, 0.0);
         assert_eq!(f.gate5, 1.0);
-        assert!(score_one(&sel, &tun(), OPUS, &usage, now(), true).usable);
+        assert!(score_one(&sel, &tun(), OPUS, &usage, now(), true, 0.0).usable);
     }
 
     #[test]
     fn a_fable_model_cannot_use_an_account_without_a_fable_window() {
         let sel = SelectionConfig::default();
         let usage = profile("personal", 0.0, 7.0, None);
-        let s = score_one(&sel, &tun(), FABLE, &usage, now(), true);
+        let s = score_one(&sel, &tun(), FABLE, &usage, now(), true, 0.0);
         assert!(!s.usable);
         assert!(s.reason.as_deref().unwrap().contains("Fable"), "{s:?}");
         assert_eq!(s.score, 0.0);
 
-        assert!(score_one(&sel, &tun(), OPUS, &usage, now(), true).usable);
+        assert!(score_one(&sel, &tun(), OPUS, &usage, now(), true, 0.0).usable);
     }
 
     #[test]
@@ -1402,6 +1608,7 @@ mod tests {
                 &usage,
                 now(),
                 true,
+                0.0,
             );
             assert!(!s.usable, "{fable}");
             assert!(
@@ -1423,6 +1630,7 @@ mod tests {
             &profile("a", 0.0, 40.0, None),
             now(),
             true,
+            0.0,
         );
         assert!((s.score - 0.6).abs() < 1e-9, "{s:?}");
     }
@@ -1496,7 +1704,7 @@ mod tests {
             ),
         ];
         for (usage, expected) in cases {
-            let s = score_one(&sel, &tun(), OPUS, &usage, now(), true);
+            let s = score_one(&sel, &tun(), OPUS, &usage, now(), true, 0.0);
             assert!(!s.usable, "{expected}");
             assert_eq!(s.score, 0.0);
             let reason = s.reason.unwrap();
@@ -1510,7 +1718,7 @@ mod tests {
             stale_reason: Some("rate\nlimited\r\x1b[2J".to_string()),
             ..profile("a", 0.0, 0.0, None)
         };
-        let reason = score_one(&sel, &tun(), OPUS, &usage, now(), true)
+        let reason = score_one(&sel, &tun(), OPUS, &usage, now(), true, 0.0)
             .reason
             .unwrap();
         assert_eq!(
@@ -1526,6 +1734,7 @@ mod tests {
             &profile("a", 0.0, 0.0, None),
             now(),
             true,
+            0.0,
         );
         assert!(!s.usable);
         assert_eq!(s.score, 0.0);
@@ -1545,6 +1754,7 @@ mod tests {
             &profile("a", 0.0, 40.0, Some(80.0)),
             now(),
             true,
+            0.0,
         );
         assert!((fable_binds.score - 0.2).abs() < 1e-9);
 
@@ -1557,6 +1767,7 @@ mod tests {
             &profile("a", 0.0, 90.0, Some(10.0)),
             now(),
             true,
+            0.0,
         );
         assert!((general_binds.score - 0.2).abs() < 1e-9);
 
@@ -1568,6 +1779,7 @@ mod tests {
             &profile("a", 92.0, 40.0, Some(80.0)),
             now(),
             true,
+            0.0,
         );
         assert!((gated.score - 0.1).abs() < 1e-9);
     }
@@ -1609,10 +1821,10 @@ mod tests {
         );
         assert!(held
             .iter()
-            .all(|s| s.usable && s.score == 0.0 && s.held_for_fable));
+            .all(|s| s.usable && s.score == 0.0 && s.held == Some(Hold::Fable)));
         assert_eq!(held[0].notes, vec![HELD_FOR_FABLE]);
         let scored = score_unreserved(&sel, &names(&["a", "b"]), &r, "claude-opus-5[1M]");
-        assert!(scored.iter().all(|s| !s.held_for_fable));
+        assert!(scored.iter().all(|s| s.held.is_none()));
         assert!((scored[0].score - 0.2).abs() < 1e-9, "{:?}", scored[0]);
         assert!((scored[1].score - 0.1).abs() < 1e-9);
         assert!(scored[0]
@@ -1710,14 +1922,15 @@ mod tests {
             .contains("no usage snapshot"));
     }
 
-    /// The `fable-reserve` stage's pass: no flag in force, the reserve
-    /// ignored.
+    /// The `fable-reserve` stage's pass: no flag in force, the Fable reserve
+    /// ignored and the interactive one kept.
     fn score_unreserved(
         sel: &SelectionConfig,
         profiles: &[String],
         report: &UsageReport,
         model: &str,
     ) -> Vec<Scored> {
+        let holds = interactive_holds(sel, Some(report), &BTreeMap::new(), profiles, now());
         score_flagged(
             sel,
             &tun(),
@@ -1726,7 +1939,11 @@ mod tests {
             model,
             now(),
             &BTreeMap::new(),
-            false,
+            Holds {
+                fable: false,
+                interactive: true,
+            },
+            &holds,
         )
     }
 
@@ -1743,7 +1960,7 @@ mod tests {
             weight: 1.0,
             gate5,
             score,
-            held_for_fable: false,
+            held: None,
             usable: true,
             reason: None,
             out: None,
@@ -1849,6 +2066,7 @@ mod tests {
             &profile("personal", 60.0, 7.0, None),
             now(),
             true,
+            0.0,
         );
         assert_eq!(
             (personal.five_hour_floor_pct, personal.five_hour_knee_pct),
@@ -1863,6 +2081,7 @@ mod tests {
             &profile("team03", 60.0, 7.0, None),
             now(),
             true,
+            0.0,
         );
         assert_eq!(
             (team.five_hour_floor_pct, team.five_hour_knee_pct),
@@ -1879,6 +2098,7 @@ mod tests {
             &profile("personal", 85.0, 7.0, None),
             now(),
             true,
+            0.0,
         );
         assert!(!personal.usable);
         assert!(
@@ -1893,6 +2113,7 @@ mod tests {
             &profile("team03", 85.0, 7.0, None),
             now(),
             true,
+            0.0,
         );
         assert!(team.usable, "{team:?}");
 
@@ -1905,6 +2126,7 @@ mod tests {
             &profile("personal", 87.5, 7.0, None),
             now(),
             true,
+            0.0,
         );
         assert!((personal.gate5 - 0.5).abs() < 1e-9, "{personal:?}");
 
@@ -2052,7 +2274,7 @@ mod tests {
             tuned("p", layer)
         };
         let early = WeeklyReset::EarlierBy(SignedDuration::from_hours(60));
-        let s = score_one(&sel, &with(early, false), OPUS, &usage, now(), true);
+        let s = score_one(&sel, &with(early, false), OPUS, &usage, now(), true, 0.0);
         assert!((s.general.unwrap().hours - 40.0).abs() < 1e-9);
         assert!((s.fable.unwrap().hours - 40.0).abs() < 1e-9);
         // 60% general less the 10% reserve, over 40 hours instead of 100.
@@ -2074,7 +2296,7 @@ mod tests {
             WeeklyReset::EarlierBy(SignedDuration::ZERO),
             WeeklyReset::At(at(100).unwrap()),
         ] {
-            let s = score_one(&sel, &with(none, false), OPUS, &usage, now(), true);
+            let s = score_one(&sel, &with(none, false), OPUS, &usage, now(), true, 0.0);
             assert!((s.general.unwrap().hours - 100.0).abs() < 1e-9);
             assert!((s.fable.unwrap().hours - 100.0).abs() < 1e-9);
             assert!(s.notes.is_empty(), "{s:?}");
@@ -2082,7 +2304,7 @@ mod tests {
 
         // A moved reset already past sits at the floor.
         let past = WeeklyReset::At(at(-1).unwrap());
-        let s = score_one(&sel, &with(past, false), OPUS, &usage, now(), true);
+        let s = score_one(&sel, &with(past, false), OPUS, &usage, now(), true, 0.0);
         assert_eq!(s.general.unwrap().hours, sel.min_time_left_h);
         assert_eq!(s.general.unwrap().resets_at, at(-1).unwrap());
 
@@ -2092,10 +2314,10 @@ mod tests {
         for w in &mut bare.windows {
             w.resets_at = None;
         }
-        let s = score_one(&sel, &with(early, false), OPUS, &bare, now(), true);
+        let s = score_one(&sel, &with(early, false), OPUS, &bare, now(), true, 0.0);
         assert!((s.general.unwrap().hours - 108.0).abs() < 1e-9);
         assert_eq!(s.general.unwrap().resets_at, at(108).unwrap());
-        let s = score_one(&sel, &with(past, false), OPUS, &bare, now(), true);
+        let s = score_one(&sel, &with(past, false), OPUS, &bare, now(), true, 0.0);
         assert!((s.general.unwrap().hours - WEEK_HOURS as f64).abs() < 1e-9);
         let week = at(WEEK_HOURS).unwrap();
         assert_eq!(
@@ -2122,6 +2344,7 @@ mod tests {
                 &usage,
                 now(),
                 true,
+                0.0,
             );
             assert!((s.general.unwrap().hours - 100.0).abs() < 1e-9);
             assert_eq!(
@@ -2138,6 +2361,7 @@ mod tests {
                 &usage,
                 now(),
                 true,
+                0.0,
             );
             assert!(s.notes.is_empty(), "{s:?}");
         }
@@ -2165,6 +2389,7 @@ mod tests {
             &usage,
             now(),
             true,
+            0.0,
         );
         let (g, f) = (s.general.unwrap(), s.fable.unwrap());
         assert!((g.hours - 50.0).abs() < 1e-9);
@@ -3299,7 +3524,7 @@ mod tests {
         assert!(choice
             .scored
             .iter()
-            .all(|s| s.score == 0.0 && s.held_for_fable));
+            .all(|s| s.score == 0.0 && s.held == Some(Hold::Fable)));
         assert!(!choice.scored.iter().any(without_reserve));
         assert_eq!(
             choice.key_notes,
@@ -3322,7 +3547,7 @@ mod tests {
             assert_eq!(choice.stage, Some(Stage::FableReserve));
             assert!(choice.degraded.is_none());
             assert!(choice.scored.iter().all(without_reserve));
-            assert!(choice.scored.iter().all(|s| !s.held_for_fable));
+            assert!(choice.scored.iter().all(|s| s.held.is_none()));
             assert_eq!(
                 choice.stage_note().as_deref(),
                 Some("no profile has general quota beyond the Fable reserve; b spends into it")
@@ -3469,7 +3694,7 @@ mod tests {
         assert!(d
             .scored
             .iter()
-            .all(|s| !s.held_for_fable && !without_reserve(s)));
+            .all(|s| s.held.is_none() && !without_reserve(s)));
     }
 
     #[test]
@@ -3483,13 +3708,638 @@ mod tests {
             profile("partial", 0.0, 40.0, Some(10.0)),
         ]);
         let scored = score_all(&sel, &tun(), &all, &r, OPUS, now());
-        let held: Vec<bool> = scored.iter().map(|s| s.held_for_fable).collect();
+        let held: Vec<bool> = scored.iter().map(|s| s.held == Some(Hold::Fable)).collect();
         assert_eq!(held, [true, false, false, false]);
         assert_eq!(profile_state(&scored[0]), HELD_FOR_FABLE);
         assert_eq!(profile_state(&scored[1]), "weekly score is zero");
         assert_eq!(profile_state(&scored[2]), "weekly score is zero");
         // Fable work holds nothing back.
         let scored = score_all(&sel, &tun(), &all, &r, FABLE, now());
-        assert!(scored.iter().all(|s| !s.held_for_fable));
+        assert!(scored.iter().all(|s| s.held.is_none()));
+    }
+
+    /// A snapshot with a 5-hour window and a general window `util_g` spent,
+    /// resetting in `reset_h` hours; no Fable bucket.
+    fn general_at(name: &str, util_g: f64, reset_h: i64) -> ProfileUsage {
+        ProfileUsage {
+            windows: vec![
+                window(FIVE_HOUR, 0.0, 3),
+                window("seven_day", util_g, reset_h),
+            ],
+            ..profile(name, 0.0, util_g, None)
+        }
+    }
+
+    fn reserving(list: &[&str]) -> SelectionConfig {
+        let mut sel = SelectionConfig::default();
+        sel.interactive_reserve_profiles = names(list);
+        sel
+    }
+
+    /// The holds as `(profile, held_pct, hours to real_reset)`, infinite hours
+    /// for a hold with no published reset.
+    fn held_by(holds: &[ReserveHold]) -> Vec<(String, f64, f64)> {
+        holds
+            .iter()
+            .map(|h| {
+                let hours = h.real_reset.map_or(f64::INFINITY, |t| {
+                    t.duration_since(now()).as_secs_f64() / 3600.0
+                });
+                (h.profile.clone(), h.held_pct, hours)
+            })
+            .collect()
+    }
+
+    fn holds_of(
+        sel: &SelectionConfig,
+        usage: Vec<ProfileUsage>,
+        candidates: &[&str],
+    ) -> Vec<(String, f64, f64)> {
+        let r = report(usage);
+        held_by(&interactive_holds(
+            sel,
+            Some(&r),
+            &BTreeMap::new(),
+            &names(candidates),
+            now(),
+        ))
+    }
+
+    #[test]
+    fn one_listed_account_with_the_reserve_left_holds_all_of_it() {
+        let sel = reserving(&["a"]);
+        let holds = holds_of(
+            &sel,
+            vec![general_at("a", 40.0, 100), general_at("b", 0.0, 150)],
+            &["a", "b"],
+        );
+        assert_eq!(holds, [("a".to_string(), 15.0, 100.0)]);
+    }
+
+    #[test]
+    fn the_farthest_real_reset_holds_and_ties_go_to_list_order() {
+        let sel = reserving(&["a", "b"]);
+        let holds = holds_of(
+            &sel,
+            vec![general_at("a", 0.0, 50), general_at("b", 0.0, 120)],
+            &["a", "b"],
+        );
+        assert_eq!(holds, [("b".to_string(), 15.0, 120.0)]);
+
+        let holds = holds_of(
+            &sel,
+            vec![general_at("b", 0.0, 80), general_at("a", 0.0, 80)],
+            &["b", "a"],
+        );
+        assert_eq!(holds, [("a".to_string(), 15.0, 80.0)]);
+    }
+
+    #[test]
+    fn a_short_holder_holds_what_it_has_and_the_next_holds_the_rest() {
+        let sel = reserving(&["a", "b", "c"]);
+        let holds = holds_of(
+            &sel,
+            vec![
+                general_at("a", 95.0, 150),
+                general_at("b", 0.0, 100),
+                general_at("c", 0.0, 50),
+            ],
+            &["a", "b", "c"],
+        );
+        assert_eq!(
+            holds,
+            [
+                ("a".to_string(), 5.0, 150.0),
+                ("b".to_string(), 10.0, 100.0)
+            ]
+        );
+
+        // Every listed account short: the holds sum to what they have.
+        let holds = holds_of(
+            &sel,
+            vec![
+                general_at("a", 95.0, 150),
+                general_at("b", 96.0, 100),
+                general_at("c", 99.0, 50),
+            ],
+            &["a", "b", "c"],
+        );
+        let total: f64 = holds.iter().map(|h| h.1).sum();
+        assert!((total - 10.0).abs() < 1e-9, "{holds:?}");
+    }
+
+    #[test]
+    fn only_a_fresh_readable_unflagged_candidate_below_100_holds() {
+        let sel = reserving(&["x", "b"]);
+        let runner_up = || general_at("b", 0.0, 50);
+        let not_a_holder = |x: ProfileUsage, candidates: &[&str]| {
+            let holds = holds_of(&sel, vec![x, runner_up()], candidates);
+            assert_eq!(holds, [("b".to_string(), 15.0, 50.0)]);
+        };
+        let x = || general_at("x", 0.0, 150);
+        not_a_holder(
+            ProfileUsage {
+                stale_reason: Some("rate limited".into()),
+                ..x()
+            },
+            &["x", "b"],
+        );
+        not_a_holder(
+            ProfileUsage {
+                updated_at: now() - SignedDuration::from_hours(2),
+                ..x()
+            },
+            &["x", "b"],
+        );
+        not_a_holder(
+            ProfileUsage {
+                auth: AuthState::Stale,
+                ..x()
+            },
+            &["x", "b"],
+        );
+        not_a_holder(
+            ProfileUsage {
+                windows: vec![window(FIVE_HOUR, 0.0, 3), window("7-day_fable", 0.0, 150)],
+                ..x()
+            },
+            &["x", "b"],
+        );
+        not_a_holder(general_at("x", 100.0, 150), &["x", "b"]);
+        // Excluded or without a credential: not a candidate of the selection.
+        not_a_holder(x(), &["b"]);
+
+        // A `general` flag stops it; a `five_hour` or `fable` flag does not.
+        let r = report(vec![x(), runner_up()]);
+        let candidates = names(&["x", "b"]);
+        let flagged = |bucket: &str| {
+            let flags = BTreeMap::from([("x".to_string(), ProfileFlags::from([flag(bucket)]))]);
+            held_by(&interactive_holds(
+                &sel,
+                Some(&r),
+                &flags,
+                &candidates,
+                now(),
+            ))[0]
+                .0
+                .clone()
+        };
+        assert_eq!(flagged(limits::GENERAL), "b");
+        assert_eq!(flagged(limits::FIVE_HOUR), "x");
+        assert_eq!(flagged(limits::FABLE), "x");
+
+        // A 5-hour window at its floor does not move the reserve.
+        let floored = ProfileUsage {
+            windows: vec![window(FIVE_HOUR, 99.5, 3), window("seven_day", 0.0, 150)],
+            ..x()
+        };
+        let holds = holds_of(&sel, vec![floored, runner_up()], &["x", "b"]);
+        assert_eq!(holds, [("x".to_string(), 15.0, 150.0)]);
+    }
+
+    #[test]
+    fn a_window_without_a_reset_orders_as_a_full_week_away() {
+        let sel = reserving(&["a", "b"]);
+        let a = ProfileUsage {
+            windows: vec![
+                window(FIVE_HOUR, 0.0, 3),
+                UsageWindow {
+                    resets_at: None,
+                    ..window("seven_day", 0.0, 0)
+                },
+            ],
+            ..profile("a", 0.0, 0.0, None)
+        };
+        let holds = holds_of(&sel, vec![a, general_at("b", 0.0, 160)], &["a", "b"]);
+        assert_eq!(holds, [("a".to_string(), 15.0, f64::INFINITY)]);
+        let holds = holds_of(
+            &sel,
+            vec![
+                ProfileUsage {
+                    windows: vec![UsageWindow {
+                        resets_at: None,
+                        ..window("seven_day", 0.0, 0)
+                    }],
+                    ..profile("a", 0.0, 0.0, None)
+                },
+                general_at("b", 0.0, 170),
+            ],
+            &["a", "b"],
+        );
+        assert_eq!(holds[0].0, "b");
+    }
+
+    #[test]
+    fn with_the_reserve_off_or_no_report_nothing_is_held() {
+        let usage = vec![general_at("a", 0.0, 100)];
+        assert!(holds_of(&SelectionConfig::default(), usage, &["a"]).is_empty());
+        assert!(interactive_holds(
+            &reserving(&["a"]),
+            None,
+            &BTreeMap::new(),
+            &names(&["a"]),
+            now()
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_weekly_reset_override_does_not_move_the_reserve() {
+        let dir = crate::testutil::TempDir::new("select-interactive-override");
+        let mut cfg = claude_config(dir.path(), &["a", "b"]);
+        for p in ["a", "b"] {
+            dir.write_file(&format!("{p}.token"), "t\n", 0o600);
+        }
+        cfg.selection.interactive_reserve_profiles = names(&["a", "b"]);
+        let usage = || reported(vec![general_at("a", 0.0, 150), general_at("b", 0.0, 100)]);
+        let early = || Some(WeeklyReset::EarlierBy(SignedDuration::from_hours(100)));
+        let tunings = [
+            tuned(
+                "a",
+                AccountLayer {
+                    priority: priority(None, early()),
+                    ..AccountLayer::default()
+                },
+            ),
+            tuned(
+                "a",
+                AccountLayer {
+                    by_model: Some(vec![crate::tuning::ModelRule {
+                        models: names(&["*opus*"]),
+                        priority: priority(None, early()),
+                    }]),
+                    ..AccountLayer::default()
+                },
+            ),
+        ];
+        for tuning in &tunings {
+            let (choice, _) = pick_tuned(&cfg, tuning, OPUS, &usage(), &[], BTreeMap::new(), true);
+            let choice = choice.unwrap();
+            assert_eq!(
+                held_by(choice.holds.as_deref().unwrap()),
+                [("a".to_string(), 15.0, 150.0)]
+            );
+            // The score runs on the moved reset; the hold keeps the published one.
+            assert_eq!(choice.scored[0].general.unwrap().resets_at, at(50).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_interactive_hold_comes_off_the_general_remainder() {
+        let sel = SelectionConfig::default();
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} != {b}");
+        // 60 left, 15 held, no Fable bucket: 45 over 100 h.
+        let s = score_one(
+            &sel,
+            &tun(),
+            OPUS,
+            &profile("a", 0.0, 40.0, None),
+            now(),
+            true,
+            15.0,
+        );
+        close(s.score, 0.45);
+        // Beside the Fable hold (0.5 × 20): 60 − 10 − 15.
+        let s = score_one(
+            &sel,
+            &tun(),
+            OPUS,
+            &profile("a", 0.0, 40.0, Some(80.0)),
+            now(),
+            true,
+            15.0,
+        );
+        close(s.score, 0.35);
+        // A Fable model: (30 − 15) / 100 h / 0.5 = 0.3 against a Fable rate of 0.9.
+        let s = score_one(
+            &sel,
+            &tun(),
+            FABLE,
+            &profile("a", 0.0, 70.0, Some(10.0)),
+            now(),
+            true,
+            15.0,
+        );
+        close(s.score, 0.3);
+    }
+
+    #[test]
+    fn held_names_the_release_that_would_help_first() {
+        let sel = SelectionConfig::default();
+        let held = |model: &str, usage: ProfileUsage, hold_i: f64| {
+            let s = score_one(&sel, &tun(), model, &usage, now(), true, hold_i);
+            assert_eq!(s.score, 0.0, "{s:?}");
+            s.held
+        };
+        // The interactive hold alone covers the remainder, a Fable hold or not.
+        assert_eq!(
+            held(OPUS, profile("a", 0.0, 90.0, None), 10.0),
+            Some(Hold::Interactive)
+        );
+        assert_eq!(
+            held(OPUS, profile("a", 0.0, 90.0, Some(10.0)), 10.0),
+            Some(Hold::Interactive)
+        );
+        assert_eq!(
+            held(FABLE, profile("a", 0.0, 90.0, Some(10.0)), 10.0),
+            Some(Hold::Interactive)
+        );
+        // 40 left above a 10-point hold, all of it under the 45-point Fable hold.
+        assert_eq!(
+            held(OPUS, profile("a", 0.0, 60.0, Some(10.0)), 10.0),
+            Some(Hold::Fable)
+        );
+        // A spent general bucket, or a Fable model with its Fable bucket spent.
+        assert_eq!(held(OPUS, profile("a", 0.0, 100.0, Some(10.0)), 10.0), None);
+        assert_eq!(
+            held(FABLE, profile("a", 0.0, 90.0, Some(100.0)), 10.0),
+            None
+        );
+
+        let s = score_one(
+            &sel,
+            &tun(),
+            OPUS,
+            &profile("a", 0.0, 90.0, None),
+            now(),
+            true,
+            10.0,
+        );
+        assert_eq!(profile_state(&s), HELD_FOR_INTERACTIVE);
+        assert_eq!(s.tier_two_reason(), Some(HELD_FOR_INTERACTIVE));
+    }
+
+    #[test]
+    fn at_a_zero_ratio_fable_work_still_keeps_off_the_held_part() {
+        let mut sel = SelectionConfig::default();
+        sel.fable_general_ratio = 0.0;
+        // The whole remainder held, Fable quota left: barred.
+        let s = score_one(
+            &sel,
+            &tun(),
+            FABLE,
+            &profile("h", 0.0, 90.0, Some(50.0)),
+            now(),
+            true,
+            10.0,
+        );
+        assert!(s.usable);
+        assert_eq!(s.score, 0.0);
+        assert_eq!(s.held, Some(Hold::Interactive));
+        // General quota above the hold: the Fable rate alone.
+        let s = score_one(
+            &sel,
+            &tun(),
+            FABLE,
+            &profile("h", 0.0, 50.0, Some(50.0)),
+            now(),
+            true,
+            15.0,
+        );
+        assert!((s.score - 0.5).abs() < 1e-9, "{s:?}");
+        // The hold released, and a non-holder with a spent general bucket: as
+        // without the reserve.
+        for util_g in [90.0, 100.0] {
+            let s = score_one(
+                &sel,
+                &tun(),
+                FABLE,
+                &profile("h", 0.0, util_g, Some(50.0)),
+                now(),
+                true,
+                0.0,
+            );
+            assert!((s.score - 0.5).abs() < 1e-9, "{s:?}");
+            assert_eq!(s.held, None);
+        }
+    }
+
+    /// `keyed` with `h` listed for the interactive reserve.
+    fn reserved(dir: &crate::testutil::TempDir, profiles: &[&str]) -> ClaudeConfig {
+        let mut cfg = keyed(dir, profiles);
+        cfg.selection.interactive_reserve_profiles = names(&["h"]);
+        cfg
+    }
+
+    /// A holder with 10 points left, all held, and no Fable bucket.
+    fn holder() -> ProfileUsage {
+        profile("h", 0.0, 90.0, None)
+    }
+
+    fn without_interactive(s: &Scored) -> bool {
+        s.notes.iter().any(|n| n == WITHOUT_INTERACTIVE)
+    }
+
+    const INTERACTIVE_NOTE: &str =
+        "no profile has general quota beyond the interactive reserve; h spends into it";
+
+    #[test]
+    fn a_key_in_budget_is_taken_before_the_interactive_reserve() {
+        let dir = crate::testutil::TempDir::new("select-interactive-key");
+        let cfg = reserved(&dir, &["a", "h"]);
+        let (choice, _) = pick(&cfg, OPUS, reported(vec![spent("a"), holder()]), &[]);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+        assert_eq!(
+            held_by(choice.holds.as_deref().unwrap()),
+            [("h".to_string(), 10.0, 100.0)]
+        );
+        assert!(
+            choice.key_notes[0].contains(
+                "(a: weekly score is zero; h: general quota is held for interactive sessions)"
+            ),
+            "{:?}",
+            choice.key_notes
+        );
+    }
+
+    #[test]
+    fn with_no_key_to_spend_the_holder_spends_the_interactive_reserve() {
+        let dir = crate::testutil::TempDir::new("select-interactive-stage");
+        let cfg = reserved(&dir, &["a", "h"]);
+        let usage = || reported(vec![spent("a"), holder()]);
+        let check = |choice: &Choice| {
+            assert_eq!(choice.account.profile, "h", "{choice:?}");
+            assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
+            assert!(choice.degraded.is_none());
+            assert!(choice
+                .scored
+                .iter()
+                .filter(|s| s.usable)
+                .all(without_interactive));
+            assert!(choice.scored.iter().all(|s| s.held.is_none()));
+            assert_eq!(choice.stage_note().as_deref(), Some(INTERACTIVE_NOTE));
+        };
+
+        let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], all_at(&cfg, 410.0), true);
+        let choice = choice.unwrap();
+        check(&choice);
+        assert!(matches!(
+            choice.keys,
+            KeyDecision::Looked { took: None, .. }
+        ));
+
+        // A launch: keys not eligible.
+        let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], all_at(&cfg, 10.0), false);
+        let choice = choice.unwrap();
+        check(&choice);
+        assert_eq!(choice.keys, KeyDecision::Ineligible);
+
+        let mut bare = claude_config(dir.path(), &["a", "h"]);
+        bare.selection.interactive_reserve_profiles = names(&["h"]);
+        let (choice, _) = pick(&bare, OPUS, usage(), &[]);
+        let choice = choice.unwrap();
+        check(&choice);
+        assert_eq!(choice.keys, KeyDecision::Ineligible);
+    }
+
+    #[test]
+    fn the_interactive_reserve_stage_releases_the_fable_reserve_too() {
+        let dir = crate::testutil::TempDir::new("select-interactive-fable-release");
+        let cfg = reserved(&dir, &["a", "h"]);
+        // 10 points left, all held for interactive sessions and all under the
+        // 45-point Fable hold.
+        let usage = || reported(vec![spent("a"), profile("h", 0.0, 90.0, Some(10.0))]);
+        for eligible in [true, false] {
+            let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], all_at(&cfg, 410.0), eligible);
+            let choice = choice.unwrap();
+            assert_eq!(choice.account.profile, "h", "{choice:?}");
+            assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
+            let h = choice.scored.iter().find(|s| s.profile == "h").unwrap();
+            assert!((h.score - 0.1).abs() < 1e-9, "{h:?}");
+            let passes: Vec<&str> = h
+                .notes
+                .iter()
+                .map(String::as_str)
+                .filter(|n| [WITHOUT_RESERVE, WITHOUT_INTERACTIVE].contains(n))
+                .collect();
+            assert_eq!(passes, [WITHOUT_RESERVE, WITHOUT_INTERACTIVE]);
+        }
+    }
+
+    #[test]
+    fn a_listed_profile_the_selection_cannot_use_holds_nothing() {
+        let dir = crate::testutil::TempDir::new("select-interactive-candidates");
+        // h has the farther reset; b's 10 points left are all it can hold.
+        let usage = || reported(vec![general_at("h", 0.0, 150), general_at("b", 90.0, 100)]);
+        let mut cfg = keyed(&dir, &["h", "b"]);
+        cfg.selection.interactive_reserve_profiles = names(&["h", "b"]);
+        let b_holds = |exclude: &[&str]| {
+            let (choice, _) = pick(&cfg, OPUS, usage(), exclude);
+            let choice = choice.unwrap();
+            assert_eq!(
+                held_by(choice.holds.as_deref().unwrap()),
+                [("b".to_string(), 10.0, 100.0)]
+            );
+            took_key(&choice, "team");
+            assert_eq!(choice.stage, Some(Stage::ApiKey));
+        };
+        // Set aside, as by a usage-limit hand-off.
+        b_holds(&["h"]);
+        std::fs::remove_file(dir.path().join("h.token")).unwrap();
+        b_holds(&[]);
+    }
+
+    #[test]
+    fn the_fable_reserve_stage_keeps_the_interactive_hold() {
+        let dir = crate::testutil::TempDir::new("select-interactive-fable-stage");
+        let mut cfg = claude_config(dir.path(), &["a", "h"]);
+        for p in ["a", "h"] {
+            dir.write_file(&format!("{p}.token"), "t\n", 0o600);
+        }
+        cfg.selection.interactive_reserve_profiles = names(&["h"]);
+        let (choice, _) = pick(&cfg, OPUS, reported(vec![held("a"), holder()]), &[]);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "a");
+        assert_eq!(choice.stage, Some(Stage::FableReserve));
+        let h = &choice.scored[1];
+        assert_eq!((h.score, h.held), (0.0, Some(Hold::Interactive)));
+        assert!(!choice.scored.iter().any(without_interactive));
+    }
+
+    #[test]
+    fn the_legacy_order_spends_the_fable_reserve_then_the_key_then_the_interactive_one() {
+        let dir = crate::testutil::TempDir::new("select-interactive-legacy");
+        let cfg = with_order(reserved(&dir, &["a", "h"]), LEGACY);
+        let (choice, _) = pick(&cfg, OPUS, reported(vec![held("a"), holder()]), &[]);
+        assert_eq!(choice.unwrap().stage, Some(Stage::FableReserve));
+
+        let (choice, _) = pick(&cfg, OPUS, reported(vec![spent("a"), holder()]), &[]);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+
+        let (choice, _) = pick_with(
+            &cfg,
+            OPUS,
+            &reported(vec![spent("a"), holder()]),
+            &[],
+            all_at(&cfg, 410.0),
+            true,
+        );
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "h");
+        assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
+    }
+
+    #[test]
+    fn fable_work_walks_quota_then_the_key_then_the_interactive_reserve() {
+        let dir = crate::testutil::TempDir::new("select-interactive-fable");
+        let cfg = reserved(&dir, &["a", "h"]);
+        let fable_holder = || profile("h", 0.0, 90.0, Some(10.0));
+        let (choice, _) = pick(&cfg, FABLE, reported(vec![spent("a"), fable_holder()]), &[]);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+
+        let (choice, _) = pick_with(
+            &cfg,
+            FABLE,
+            &reported(vec![spent("a"), fable_holder()]),
+            &[],
+            all_at(&cfg, 410.0),
+            true,
+        );
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "h");
+        assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
+        assert!(!choice.scored.iter().any(without_reserve));
+
+        // At a zero ratio the holder's Fable room still waits for the key.
+        let mut zero = cfg.clone();
+        zero.selection.fable_general_ratio = 0.0;
+        let usage = || {
+            reported(vec![
+                profile("a", 0.0, 10.0, Some(100.0)),
+                profile("h", 0.0, 90.0, Some(10.0)),
+            ])
+        };
+        let (choice, _) = pick(&zero, FABLE, usage(), &[]);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+        let (choice, _) = pick_with(&zero, FABLE, &usage(), &[], all_at(&zero, 410.0), true);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "h");
+        assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
+    }
+
+    #[test]
+    fn with_every_candidate_spent_the_last_resort_still_takes_the_turn() {
+        let dir = crate::testutil::TempDir::new("select-interactive-spent");
+        let cfg = reserved(&dir, &["a", "h"]);
+        let (choice, _) = pick_with(
+            &cfg,
+            OPUS,
+            &reported(vec![spent("a"), spent("h")]),
+            &[],
+            all_at(&cfg, 410.0),
+            true,
+        );
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "a");
+        assert_eq!(choice.stage, None);
+        assert_eq!(choice.holds.as_deref(), Some(&[][..]));
+        assert!(!choice.scored.iter().any(without_interactive));
     }
 }

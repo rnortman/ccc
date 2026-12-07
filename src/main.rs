@@ -742,6 +742,9 @@ fn which_output(
             "degraded": choice.and_then(|c| c.degraded.clone()),
             "stage": choice.and_then(|c| c.stage).map(config::Stage::as_str),
             "candidates": candidates,
+            "interactive_reserve": choice
+                .and_then(|c| c.holds.as_deref())
+                .map_or_else(Vec::new, |h| h.iter().map(hold_json).collect()),
             "api_keys": keys.iter().map(key_json).collect::<Vec<_>>(),
             "goose_policy": r.goose,
             "config": sources.site.path.path.to_string_lossy(),
@@ -801,6 +804,10 @@ fn which_output(
                         .unwrap_or("-")
                 ));
             }
+            if let Some(holds) = &c.holds {
+                out.push('\n');
+                out.push_str(&reserve_line(holds));
+            }
         }
         for k in keys {
             out.push('\n');
@@ -841,6 +848,36 @@ fn key_line(k: &select::KeyRow) -> String {
         k.name,
         if k.models_match { "yes" } else { "no" },
     )
+}
+
+/// What the interactive reserve holds, in fill order, under the candidate
+/// table.
+fn reserve_line(holds: &[select::ReserveHold]) -> String {
+    if holds.is_empty() {
+        return "interactive reserve: nothing held".to_string();
+    }
+    let held: Vec<String> = holds
+        .iter()
+        .map(|h| {
+            let reset = h.real_reset.map_or_else(
+                || "no published general reset".to_string(),
+                |t| format!("real general reset {t}"),
+            );
+            format!(
+                "{} holds {:.1} % of general ({reset})",
+                h.profile, h.held_pct
+            )
+        })
+        .collect();
+    format!("interactive reserve: {}", held.join("; "))
+}
+
+fn hold_json(h: &select::ReserveHold) -> serde_json::Value {
+    serde_json::json!({
+        "profile": h.profile,
+        "held_pct": h.held_pct,
+        "real_resets_g": h.real_reset.map(|t| t.to_string()),
+    })
 }
 
 fn key_json(k: &select::KeyRow) -> serde_json::Value {
@@ -2294,13 +2331,18 @@ mod tests {
         assert!(err.contains("CCC_HARNESS_EXPLORER"), "{err}");
     }
 
-    #[test]
-    fn which_picks_and_lists_keys_with_the_configured_tuning() {
-        use crate::tuning::{AccountLayer, Priority, Tuning, TuningLayer};
-        use crate::usage::{ProfileUsage, UsageReport, UsageSource, UsageWindow};
-        use claude_usage_mqtt_core::{AuthState, FIVE_HOUR};
+    /// A `ccc which` setup: an `explorer` agent on `claude-haiku-4-5`, a token
+    /// for each of `profiles` under token auth, an API key `team` with no key
+    /// file (listed, never taken), and `XDG_CONFIG_HOME` in the temp dir.
+    struct WhichFixture {
+        _dir: TempDir,
+        cfg: Config,
+        env: BTreeMap<String, String>,
+        sources: config::ConfigSources,
+    }
 
-        let dir = TempDir::new("which-tuning");
+    fn which_fixture(tag: &str, profiles: &[&str]) -> WhichFixture {
+        let dir = TempDir::new(tag);
         std::fs::create_dir_all(dir.path().join("agents")).unwrap();
         std::fs::create_dir_all(dir.path().join("tokens")).unwrap();
         std::fs::write(
@@ -2308,7 +2350,7 @@ mod tests {
             "---\nname: explorer\ndescription: Investigates\nharness: claude\nmodel: claude-haiku-4-5\n---\nbody\n",
         )
         .unwrap();
-        for name in ["team03", "team04"] {
+        for name in profiles {
             let token = dir.path().join(format!("tokens/{name}.token"));
             std::fs::write(&token, "sk-ant-oat-x\n").unwrap();
             #[cfg(unix)]
@@ -2323,53 +2365,39 @@ mod tests {
         };
         cfg.claude.auth = config::ClaudeAuth::Token;
         cfg.claude.token_dir = dir.path().join("tokens").display().to_string();
-        cfg.claude.profiles = vec!["team03".into(), "team04".into()];
+        cfg.claude.profiles = profiles.iter().map(|p| p.to_string()).collect();
         cfg.claude.api_keys.insert(
             "team".into(),
-            config::ApiKeyConfig::new("/k", 100.0, &["*"]),
+            config::ApiKeyConfig::new("/nonexistent/team.key", 100.0, &["*"]),
         );
         let env = BTreeMap::from([(
             "XDG_CONFIG_HOME".to_string(),
             dir.path().join("xdg").display().to_string(),
         )]);
         let sources = sources_in(&env);
-        let now = Timestamp::now();
-        let resets = now
-            .checked_add(jiff::SignedDuration::from_hours(100))
-            .unwrap();
-        // team03 has more weekly headroom, so it wins unweighted.
-        let usage = || {
-            UsageSource::Report(UsageReport {
-                profiles: [("team03", 40.0), ("team04", 50.0)]
-                    .map(|(name, util_g)| ProfileUsage {
-                        profile: name.into(),
-                        auth: AuthState::Ok,
-                        stale_reason: None,
-                        updated_at: now,
-                        windows: vec![
-                            UsageWindow {
-                                key: FIVE_HOUR.to_string(),
-                                utilization: 10.0,
-                                resets_at: None,
-                            },
-                            UsageWindow {
-                                key: "seven_day".to_string(),
-                                utilization: util_g,
-                                resets_at: Some(resets),
-                            },
-                        ],
-                    })
-                    .to_vec(),
-                daemon_status: Some("online".into()),
-            })
-        };
-        let run = |cfg: &Config| {
+        WhichFixture {
+            _dir: dir,
+            cfg,
+            env,
+            sources,
+        }
+    }
+
+    impl WhichFixture {
+        /// `ccc which explorer` (text, or `--json`) under `cfg`.
+        fn run(
+            &self,
+            cfg: &Config,
+            now: Timestamp,
+            usage: &dyn Fn() -> usage::UsageSource,
+            as_json: bool,
+        ) -> String {
             let ctx = WhichCtx {
                 cfg,
-                sources: &sources,
-                env: &env,
+                sources: &self.sources,
+                env: &self.env,
                 now,
-                usage: &usage,
+                usage,
                 accounts: &no_accounts,
             };
             let mut out = Vec::new();
@@ -2377,13 +2405,59 @@ mod tests {
                 &ctx,
                 "explorer",
                 None,
-                false,
+                as_json,
                 &mut out,
                 &mut std::io::sink(),
             )
             .unwrap();
             String::from_utf8(out).unwrap()
-        };
+        }
+    }
+
+    /// A fresh, online report: per `(profile, util_g, resets_at)` row, a
+    /// 5-hour window at 10 % and a `seven_day` window at `util_g`.
+    fn general_report(now: Timestamp, rows: &[(&str, f64, Timestamp)]) -> usage::UsageSource {
+        use claude_usage_mqtt_core::{AuthState, FIVE_HOUR};
+        use usage::{ProfileUsage, UsageReport, UsageWindow};
+        usage::UsageSource::Report(UsageReport {
+            profiles: rows
+                .iter()
+                .map(|&(name, util_g, resets)| ProfileUsage {
+                    profile: name.into(),
+                    auth: AuthState::Ok,
+                    stale_reason: None,
+                    updated_at: now,
+                    windows: vec![
+                        UsageWindow {
+                            key: FIVE_HOUR.to_string(),
+                            utilization: 10.0,
+                            resets_at: None,
+                        },
+                        UsageWindow {
+                            key: "seven_day".to_string(),
+                            utilization: util_g,
+                            resets_at: Some(resets),
+                        },
+                    ],
+                })
+                .collect(),
+            daemon_status: Some("online".into()),
+        })
+    }
+
+    #[test]
+    fn which_picks_and_lists_keys_with_the_configured_tuning() {
+        use crate::tuning::{AccountLayer, Priority, Tuning, TuningLayer};
+
+        let fx = which_fixture("which-tuning", &["team03", "team04"]);
+        let mut cfg = fx.cfg.clone();
+        let now = Timestamp::now();
+        let resets = now
+            .checked_add(jiff::SignedDuration::from_hours(100))
+            .unwrap();
+        // team03 has more weekly headroom, so it wins unweighted.
+        let usage = || general_report(now, &[("team03", 40.0, resets), ("team04", 50.0, resets)]);
+        let run = |cfg: &Config| fx.run(cfg, now, &usage, false);
 
         let text = run(&cfg);
         assert!(text.contains("profile=team03"), "{text}");
@@ -2407,6 +2481,156 @@ mod tests {
         assert!(text.contains("profile=team04"), "{text}");
         assert!(text.contains("weight 2"), "{text}");
         assert!(text.contains("api-key team weight 3: "), "{text}");
+    }
+
+    #[test]
+    fn which_says_what_the_interactive_reserve_holds() {
+        use crate::tuning::{AccountLayer, Priority, Tuning, TuningLayer, WeeklyReset};
+
+        let fx = which_fixture("which-interactive-reserve", &["a", "h"]);
+        let base = fx.cfg.clone();
+        let listing = |list: &[&str]| {
+            let mut cfg = base.clone();
+            cfg.claude.selection.interactive_reserve_profiles =
+                list.iter().map(|s| s.to_string()).collect();
+            cfg
+        };
+        let now = Timestamp::now();
+        let in_h = |h: i64| {
+            now.checked_add(jiff::SignedDuration::from_hours(h))
+                .unwrap()
+        };
+        let run = |cfg: &Config, rows: [(&str, f64, i64); 2], as_json: bool| {
+            let rows = rows.map(|(name, util_g, reset_h)| (name, util_g, in_h(reset_h)));
+            fx.run(cfg, now, &|| general_report(now, &rows), as_json)
+        };
+        let json = |cfg: &Config, rows| -> serde_json::Value {
+            serde_json::from_str(&run(cfg, rows, true)).unwrap()
+        };
+        let header =
+            "profile     util5 util_g util_f hours_g  gate5 tier    score usable  reason/note";
+        let roomy = [("a", 40.0, 100), ("h", 40.0, 150)];
+
+        // Off: no line, an empty array.
+        let text = run(&base, roomy, false);
+        assert!(!text.contains("interactive reserve"), "{text}");
+        assert!(text.contains(header), "{text}");
+        assert_eq!(
+            json(&base, roomy)["interactive_reserve"],
+            serde_json::json!([])
+        );
+
+        // One holder: the line sits between the table and the key lines.
+        let one = listing(&["a", "h"]);
+        let text = run(&one, roomy, false);
+        let line = format!(
+            "interactive reserve: h holds 15.0 % of general (real general reset {})",
+            in_h(150)
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines.iter().position(|l| *l == line).expect(&text);
+        assert!(lines[at - 1].starts_with("h "), "{text}");
+        assert!(lines[at + 1].starts_with("api-key team"), "{text}");
+        assert!(text.contains(header), "{text}");
+        let v = json(&one, roomy);
+        assert_eq!(
+            v["interactive_reserve"],
+            serde_json::json!([{"profile": "h", "held_pct": 15.0, "real_resets_g": in_h(150).to_string()}])
+        );
+
+        // Two holders, in fill order.
+        let short = [("a", 40.0, 100), ("h", 95.0, 150)];
+        let text = run(&one, short, false);
+        assert!(
+            text.contains(&format!(
+                "interactive reserve: h holds 5.0 % of general (real general reset {}); \
+                 a holds 10.0 % of general (real general reset {})",
+                in_h(150),
+                in_h(100)
+            )),
+            "{text}"
+        );
+        let holds = &json(&one, short)["interactive_reserve"];
+        assert_eq!(holds[0]["profile"], "h");
+        assert_eq!(holds[1]["profile"], "a");
+        assert_eq!(holds[1]["held_pct"], 10.0);
+
+        let only_h = listing(&["h"]);
+        let nothing = "interactive reserve: nothing held";
+        let text = run(&only_h, [("a", 40.0, 100), ("h", 100.0, 150)], false);
+        assert!(text.lines().any(|l| l == nothing), "{text}");
+
+        let down = || usage::UsageSource::Unavailable("broker unreachable".into());
+        let text = fx.run(&only_h, now, &down, false);
+        assert!(text.lines().any(|l| l == nothing), "{text}");
+        let h_row = text.lines().find(|l| l.starts_with("h ")).expect(&text);
+        assert!(h_row.contains("usage data unavailable:"), "{text}");
+        let v: serde_json::Value =
+            serde_json::from_str(&fx.run(&only_h, now, &down, true)).unwrap();
+        assert_eq!(v["interactive_reserve"], serde_json::json!([]));
+
+        // The stage that won, when nothing but the reserve can take the turn.
+        let v = json(&only_h, [("a", 100.0, 100), ("h", 90.0, 150)]);
+        assert_eq!(v["stage"], "interactive-reserve");
+        assert_eq!(v["profile"], "h");
+        let text = run(&only_h, [("a", 100.0, 100), ("h", 90.0, 150)], false);
+        assert!(
+            text.contains("h         ") && text.contains("scored without the interactive reserve"),
+            "{text}"
+        );
+
+        // A weekly-reset override on the holder moves its candidate reset,
+        // not the reset the hold reports.
+        let mut moved = only_h.clone();
+        moved.tuning = Tuning::default().overlay(&TuningLayer {
+            accounts: BTreeMap::from([(
+                "h".to_string(),
+                AccountLayer {
+                    priority: Priority {
+                        weight: None,
+                        weekly_reset: Some(WeeklyReset::EarlierBy(
+                            jiff::SignedDuration::from_hours(100),
+                        )),
+                    },
+                    ..AccountLayer::default()
+                },
+            )]),
+            ..TuningLayer::default()
+        });
+        let v = json(&moved, roomy);
+        assert_eq!(v["candidates"][1]["profile"], "h");
+        assert_eq!(v["candidates"][1]["resets_g"], in_h(50).to_string());
+        assert_eq!(
+            v["interactive_reserve"][0]["real_resets_g"],
+            in_h(150).to_string()
+        );
+        let text = run(&moved, roomy, false);
+        assert!(
+            text.contains(&format!("(real general reset {})", in_h(150))),
+            "{text}"
+        );
+
+        // A holder whose weekly window was published without a reset.
+        let unpublished =
+            || match general_report(now, &[("a", 40.0, in_h(100)), ("h", 40.0, in_h(150))]) {
+                usage::UsageSource::Report(mut r) => {
+                    r.profiles[1].windows[1].resets_at = None;
+                    usage::UsageSource::Report(r)
+                }
+                other => other,
+            };
+        let text = fx.run(&one, now, &unpublished, false);
+        assert!(
+            text.lines().any(|l| l
+                == "interactive reserve: h holds 15.0 % of general (no published general reset)"),
+            "{text}"
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&fx.run(&one, now, &unpublished, true)).unwrap();
+        assert_eq!(
+            v["interactive_reserve"],
+            serde_json::json!([{"profile": "h", "held_pct": 15.0, "real_resets_g": null}])
+        );
     }
 
     #[test]
@@ -2513,7 +2737,7 @@ mod tests {
                     weight: 2.0,
                     gate5: 1.0,
                     score: 0.03,
-                    held_for_fable: false,
+                    held: None,
                     usable: true,
                     reason: None,
                     out: None,
@@ -2537,7 +2761,7 @@ mod tests {
                     weight: 1.0,
                     gate5: 0.0,
                     score: 0.0,
-                    held_for_fable: false,
+                    held: None,
                     usable: false,
                     reason: Some(
                         "the 5-hour window is at or below its floor (0.1 % left, floor 1 %)".into(),
@@ -2559,7 +2783,7 @@ mod tests {
                     weight: 1.0,
                     gate5: 1.0,
                     score: 0.0,
-                    held_for_fable: false,
+                    held: None,
                     usable: false,
                     reason: Some("no Fable weekly window in the snapshot".into()),
                     out: Some(select::Out::NoFableWindow),
@@ -2579,7 +2803,7 @@ mod tests {
                     weight: 1.0,
                     gate5: 0.75,
                     score: 0.8,
-                    held_for_fable: false,
+                    held: None,
                     usable: true,
                     reason: None,
                     out: None,
@@ -2599,7 +2823,7 @@ mod tests {
                     weight: 1.0,
                     gate5: 1.0,
                     score: 0.0,
-                    held_for_fable: false,
+                    held: None,
                     usable: true,
                     reason: None,
                     out: None,
@@ -2614,6 +2838,7 @@ mod tests {
             keys: select::KeyDecision::ProfileWon,
             key_notes: Vec::new(),
             stage: Some(crate::config::Stage::FableReserve),
+            holds: None,
         };
         let keys = vec![
             select::KeyRow {
