@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.10.0 — 2026-12-07
+
 - **New: an interactive reserve, so you can still start `ccc launch` when
   quota runs low.** An interactive session (`ccc launch`) cannot run on an API
   key, so once every account's general weekly quota was used up, subagents
