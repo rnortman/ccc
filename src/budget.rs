@@ -45,6 +45,36 @@ pub struct Ledger {
     /// The last time an operator cleared the flag on this host.
     pub cleared_at: Option<Timestamp>,
     pub updated_at: Timestamp,
+    /// Each measured key turn this month, in charge order. A ledger begun by
+    /// a `ccc` that kept no times has spend in `usd` that none of these
+    /// account for.
+    #[serde(default)]
+    pub charges: Vec<Charge>,
+    /// Each `ccc budget set` on this host this month, in entry order.
+    #[serde(default)]
+    pub corrections: Vec<Correction>,
+}
+
+/// One measured key turn's cost, stamped when the turn was charged.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Charge {
+    pub at: Timestamp,
+    pub usd: f64,
+}
+
+/// A figure the Platform showed, entered with `ccc budget set`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Correction {
+    /// When `set` ran.
+    pub entered_at: Timestamp,
+    /// When the Platform showed the figure.
+    pub at: Timestamp,
+    /// The month's spend as of `at`.
+    pub spent_usd: f64,
+    /// The remaining figure entered, when `--remaining` was used.
+    pub remaining_usd: Option<f64>,
+    /// The correction this entry produced.
+    pub adjust_usd: f64,
 }
 
 impl Ledger {
@@ -59,6 +89,8 @@ impl Ledger {
             exhausted: None,
             cleared_at: None,
             updated_at: now,
+            charges: Vec::new(),
+            corrections: Vec::new(),
         }
     }
 
@@ -80,9 +112,100 @@ pub struct Identity {
 /// The budget period `now` falls in for `key`: the calendar month in its
 /// `reset_tz`.
 pub fn month_of(key: &ApiKeyConfig, now: Timestamp) -> Result<String> {
-    let tz = jiff::tz::TimeZone::get(&key.reset_tz)
-        .with_context(|| format!("reset_tz {:?}", key.reset_tz))?;
-    Ok(now.to_zoned(tz).strftime("%Y-%m").to_string())
+    Ok(now.to_zoned(reset_zone(key)?).strftime("%Y-%m").to_string())
+}
+
+fn reset_zone(key: &ApiKeyConfig) -> Result<jiff::tz::TimeZone> {
+    jiff::tz::TimeZone::get(&key.reset_tz).with_context(|| format!("reset_tz {:?}", key.reset_tz))
+}
+
+/// The start of the calendar month `now` falls in, in `key`'s `reset_tz`,
+/// and the start of the next one.
+pub fn month_bounds(key: &ApiKeyConfig, now: Timestamp) -> Result<(Timestamp, Timestamp)> {
+    let tz = reset_zone(key)?;
+    let first = now.to_zoned(tz.clone()).date().first_of_month();
+    let next = first.last_of_month().tomorrow()?;
+    let start_of = |d: jiff::civil::Date| -> Result<Timestamp> {
+        Ok(d.to_zoned(tz.clone())?.start_of_day()?.timestamp())
+    };
+    Ok((start_of(first)?, start_of(next)?))
+}
+
+/// Where a key's pace line stands at an instant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaceLine {
+    /// The start of the next month in `reset_tz`.
+    pub month_end: Timestamp,
+    /// When the line reaches the spendable budget: `month_end` less the
+    /// key's `pace_end_earlier_h`.
+    pub pace_end: Timestamp,
+    /// The spendable budget (`budget_usd - reserve_usd`) times the elapsed
+    /// fraction of the span from the month's start to `pace_end`.
+    pub pace_usd: f64,
+}
+
+/// `key`'s pace line at `now`, ending `pace_end_earlier_h` hours before the
+/// month does.
+pub fn pace_line(key: &ApiKeyConfig, pace_end_earlier_h: f64, now: Timestamp) -> Result<PaceLine> {
+    let (start, month_end) = month_bounds(key, now)?;
+    let offset = jiff::SignedDuration::try_from_secs_f64(pace_end_earlier_h * 3600.0)
+        .with_context(|| format!("pace_end_earlier_h {pace_end_earlier_h}"))?;
+    let pace_end = month_end.checked_sub(offset)?;
+    let spendable = key.budget_usd - key.reserve_usd;
+    let fraction = if now >= pace_end {
+        1.0
+    } else {
+        let elapsed = now.duration_since(start).as_secs_f64();
+        let span = pace_end.duration_since(start).as_secs_f64();
+        if span > 0.0 {
+            (elapsed / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    Ok(PaceLine {
+        month_end,
+        pace_end,
+        pace_usd: spendable * fraction,
+    })
+}
+
+/// The figure `ccc budget set` was given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Figure {
+    /// The month's spend.
+    Spent(f64),
+    /// What is left of the key's `budget_usd`.
+    Remaining(f64),
+}
+
+/// A figure the Platform showed and when it showed it: now when `at` is
+/// `None`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reading {
+    pub figure: Figure,
+    pub at: Option<Timestamp>,
+}
+
+/// What `set_spent` did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Corrected {
+    pub ledger: Ledger,
+    /// The reading's time.
+    pub at: Timestamp,
+    /// The month's spend as of `at`.
+    pub spent_usd: f64,
+    /// This host's charges stamped after `at`.
+    pub after_usd: f64,
+    /// Where the corrected figure may be wrong.
+    pub notes: Vec<String>,
+}
+
+impl Corrected {
+    /// The month's spend now, as set.
+    pub fn target_usd(&self) -> f64 {
+        self.spent_usd + self.after_usd
+    }
 }
 
 /// What to do with a ledger file that does not parse.
@@ -177,7 +300,10 @@ impl Ledgers {
         self.update(name, key, now, Damaged::Refuse, |ledger| {
             ledger.turns += 1;
             match cost.filter(|c| c.is_finite() && *c >= 0.0) {
-                Some(cost) => ledger.usd += cost,
+                Some(cost) => {
+                    ledger.usd += cost;
+                    ledger.charges.push(Charge { at: now, usd: cost });
+                }
                 None => ledger.unmeasured_turns += 1,
             }
             Ok(())
@@ -215,35 +341,107 @@ impl Ledgers {
         })
     }
 
-    /// Sets this host's correction so that its figure plus every other
-    /// publisher's and host's figure for the month equals `spent`. `remote` is
-    /// `None` when the bus is off, and the ledger alone is reconciled;
-    /// `Some(None)` when the broker could not be read, which is refused. A
-    /// damaged ledger is replaced.
+    /// Takes `reading` as the month's spend as of its time `T`, and sets this
+    /// host's correction so that its figure plus every other publisher's and
+    /// host's figure for the month equals that spend plus this host's charges
+    /// stamped after `T`. Other hosts' spend after `T` is not known and counts
+    /// as 0; a note names each host whose record changed after `T` and does
+    /// not state zero turns this month. The entry is recorded in the ledger's
+    /// `corrections`. With the bus off the ledger alone is reconciled; an
+    /// unreadable broker is refused. A damaged ledger is replaced.
     pub fn set_spent(
         &self,
         name: &str,
         key: &ApiKeyConfig,
         now: Timestamp,
-        spent: f64,
-        remote: Option<Option<(&[AccountSpend], &Identity)>>,
-    ) -> Result<Ledger> {
-        if !spent.is_finite() || spent < 0.0 {
-            bail!("--spent must be a finite number of dollars, at least 0 (got {spent})");
-        }
-        let others = match remote {
-            None => 0.0,
-            Some(None) => bail!(
-                "the broker could not be read, so the other hosts' spend on {name} is unknown; nothing was changed"
-            ),
-            Some(Some((records, me))) => {
-                let month = month_of(key, now)?;
-                others(records, name, &month, me).map(|r| r.usd).sum()
+        reading: Reading,
+        remote: RemoteRead<'_>,
+    ) -> Result<Corrected> {
+        let (spent, remaining) = match reading.figure {
+            Figure::Spent(spent) => {
+                if !spent.is_finite() || spent < 0.0 {
+                    bail!("--spent must be a finite number of dollars, at least 0 (got {spent})");
+                }
+                (spent, None)
+            }
+            Figure::Remaining(left) => {
+                if !left.is_finite() {
+                    bail!("--remaining must be a finite number of dollars (got {left})");
+                }
+                if left > key.budget_usd {
+                    bail!(
+                        "--remaining ${left:.2} is above {name}'s budget_usd ${:.2}, so the spent figure would be below 0",
+                        key.budget_usd
+                    );
+                }
+                (key.budget_usd - left, Some(left))
             }
         };
-        self.update(name, key, now, Damaged::Replace, |ledger| {
-            ledger.adjust_usd = spent - others - ledger.usd;
+        let at = reading.at.unwrap_or(now);
+        if at > now {
+            bail!("--at {at} is after now ({now})");
+        }
+        let month = month_of(key, now)?;
+        let (start, _) = month_bounds(key, now)?;
+        if at < start {
+            bail!(
+                "--at {at} is before {name}'s month {month} began ({start} in {}); a reading from another month says nothing about this one",
+                key.reset_tz
+            );
+        }
+        let mut notes = Vec::new();
+        let others = match remote {
+            RemoteRead::Off => 0.0,
+            RemoteRead::Unavailable => bail!(
+                "the broker could not be read, so the other hosts' spend on {name} is unknown; nothing was changed"
+            ),
+            RemoteRead::Records(records, me) => {
+                let mut sum = 0.0;
+                for r in others(records, name, &month, me) {
+                    sum += r.usd;
+                    // A record stating no turn this month charged nothing,
+                    // however recent its `updated_at`.
+                    if reading.at.is_some() && r.updated_at > at && r.turns != Some(0) {
+                        notes.push(format!(
+                            "{}/{} has charged {name} since {at:.0} (its record changed at {:.0}); its spend after {at:.0} is not known here and is not counted",
+                            r.publisher, r.host, r.updated_at
+                        ));
+                    }
+                }
+                sum
+            }
+        };
+        let mut after_usd = 0.0;
+        let ledger = self.update(name, key, now, Damaged::Replace, |ledger| {
+            after_usd = ledger
+                .charges
+                .iter()
+                .filter(|c| c.at > at)
+                // From +0.0: an empty `sum` of f64 is -0.0, printed "$-0.00".
+                .fold(0.0, |sum, c| sum + c.usd);
+            let timed: f64 = ledger.charges.iter().map(|c| c.usd).sum();
+            let first_timed = ledger.charges.iter().map(|c| c.at).min().unwrap_or(now);
+            if ledger.usd - timed > 1e-9 && at < first_timed {
+                notes.push(format!(
+                    "{name}'s turns before {first_timed:.0} were charged by an earlier ccc without times; they are counted as before {at:.0}"
+                ));
+            }
+            ledger.adjust_usd = spent + after_usd - others - ledger.usd;
+            ledger.corrections.push(Correction {
+                entered_at: now,
+                at,
+                spent_usd: spent,
+                remaining_usd: remaining,
+                adjust_usd: ledger.adjust_usd,
+            });
             Ok(())
+        })?;
+        Ok(Corrected {
+            ledger,
+            at,
+            spent_usd: spent,
+            after_usd,
+            notes,
         })
     }
 
@@ -359,6 +557,17 @@ pub struct BudgetView {
     pub exhausted: Option<Exhausted>,
     /// Whether other hosts' records were read.
     pub remote: bool,
+    /// The bus is on and the broker could not be read, so `spent_usd` is
+    /// this host's figure alone.
+    pub broker_unreadable: bool,
+    /// The start of the next month in `reset_tz`.
+    pub month_end: Timestamp,
+    /// When the pace line reaches the spendable budget.
+    pub pace_end: Timestamp,
+    /// The pace line now.
+    pub pace_usd: f64,
+    /// This host's corrections this month, in entry order.
+    pub corrections: Vec<Correction>,
     /// Why this host's ledger could not be read; its figure is then 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_error: Option<String>,
@@ -376,19 +585,83 @@ impl BudgetView {
             && self.exhausted.is_none()
             && self.spent_usd < self.budget_usd - self.reserve_usd
     }
+
+    /// Spend below the pace line, on whatever spend figure the view holds.
+    pub fn under_line(&self) -> bool {
+        self.spent_usd < self.pace_usd
+    }
+
+    /// In budget, other hosts' spend known, and under the pace line: the
+    /// test for taking the key ahead of quota.
+    pub fn on_pace(&self) -> bool {
+        self.in_budget() && !self.broker_unreadable && self.under_line()
+    }
+
+    /// Why an in-budget view is not [`on_pace`](Self::on_pace).
+    pub fn pace_reason(&self) -> String {
+        if self.broker_unreadable {
+            "spend on other hosts unknown (the broker could not be read)".to_string()
+        } else {
+            self.over_line_reason()
+        }
+    }
+
+    /// The spend and the pace line, as the reason a view over its line is
+    /// passed over.
+    pub fn over_line_reason(&self) -> String {
+        format!(
+            "over its pace line: ${:.2} of ${:.2}",
+            self.spent_usd, self.pace_usd
+        )
+    }
+
+    /// A parenthesised [`THIS_HOST_ONLY`] suffix when the view read no other
+    /// host's records; empty otherwise.
+    pub fn this_host_suffix(&self) -> String {
+        if self.remote {
+            String::new()
+        } else {
+            format!(" ({THIS_HOST_ONLY})")
+        }
+    }
+}
+
+/// The outcome of reading other hosts' account records, as a view takes it.
+#[derive(Debug, Clone, Copy)]
+pub enum RemoteRead<'a> {
+    /// The bus is off; this host's ledgers are the whole picture.
+    Off,
+    /// The bus is on but the broker could not be read.
+    Unavailable,
+    /// Every retained account record, read as this host's identity.
+    Records(&'a [AccountSpend], &'a Identity),
+}
+
+impl<'a> RemoteRead<'a> {
+    /// The records and identity of a successful read.
+    pub fn records(self) -> Option<(&'a [AccountSpend], &'a Identity)> {
+        match self {
+            RemoteRead::Records(r, me) => Some((r, me)),
+            _ => None,
+        }
+    }
 }
 
 /// The view of `name` from this host's `ledger` and, when they could be
-/// read, every retained account record (`remote`). This host's own retained
+/// read, every retained account record (`remote`), with its pace line ending
+/// `pace_end_earlier_h` hours before the month does. This host's own retained
 /// record is ignored: the ledger is authoritative for it.
 pub fn view(
     name: &str,
     key: &ApiKeyConfig,
+    pace_end_earlier_h: f64,
     now: Timestamp,
     ledger: std::result::Result<Ledger, String>,
-    remote: Option<(&[AccountSpend], &Identity)>,
+    remote_read: RemoteRead<'_>,
 ) -> Result<BudgetView> {
     let month = month_of(key, now)?;
+    let pace = pace_line(key, pace_end_earlier_h, now)?;
+    let remote = remote_read.records();
     let (local, ledger_error) = match ledger {
         Ok(ledger) => (ledger, None),
         Err(e) => (Ledger::empty(month.clone(), now), Some(e)),
@@ -424,6 +697,11 @@ pub fn view(
         unmeasured_turns: local.unmeasured_turns,
         exhausted: claude_usage_mqtt_core::exhausted(&records, name, &month, None, now).cloned(),
         remote: remote.is_some(),
+        broker_unreadable: matches!(remote_read, RemoteRead::Unavailable),
+        month_end: pace.month_end,
+        pace_end: pace.pace_end,
+        pace_usd: pace.pace_usd,
+        corrections: local.corrections.clone(),
         ledger_error,
         ignored,
         month,
@@ -435,7 +713,7 @@ pub fn views(
     cfg: &Config,
     ledgers: &Ledgers,
     now: Timestamp,
-    remote: Option<(&[AccountSpend], &Identity)>,
+    remote: RemoteRead<'_>,
 ) -> Result<BTreeMap<String, BudgetView>> {
     each_view(cfg, ledgers, now, remote)
         .map(|(name, v)| Ok((name.clone(), v?)))
@@ -472,7 +750,7 @@ pub fn bus_accounts(cfg: &Config, env: &dyn EnvSource, now: Timestamp, bus: &dyn
     let remote = remote_of(&remote, bus);
     Accounts {
         keys: lenient(each_view(cfg, &ledgers, now, remote)),
-        flags: flags_in_force(&files, remote, now),
+        flags: flags_in_force(&files, remote.records(), now),
     }
 }
 
@@ -506,14 +784,14 @@ fn lenient<'a>(
         .collect()
 }
 
-/// The records of a successful read, with the identity they are read as.
-fn remote_of<'a>(
-    remote: &'a Remote,
-    bus: &'a dyn Bus,
-) -> Option<(&'a [AccountSpend], &'a Identity)> {
+/// The read's outcome, a successful one with the identity it is read as.
+fn remote_of<'a>(remote: &'a Remote, bus: &'a dyn Bus) -> RemoteRead<'a> {
     match (remote, bus.identity()) {
-        (Remote::Records(records), Some(me)) => Some((records.as_slice(), me)),
-        _ => None,
+        (Remote::Records(records), Some(me)) => RemoteRead::Records(records.as_slice(), me),
+        // Records with no identity to read them as cannot be told apart from
+        // this host's own, so other hosts' spend is unknown.
+        (Remote::Records(_), None) | (Remote::Unavailable(_), _) => RemoteRead::Unavailable,
+        (Remote::Off, _) => RemoteRead::Off,
     }
 }
 
@@ -581,11 +859,12 @@ fn each_view<'a>(
     cfg: &'a Config,
     ledgers: &'a Ledgers,
     now: Timestamp,
-    remote: Option<(&'a [AccountSpend], &'a Identity)>,
+    remote: RemoteRead<'a>,
 ) -> impl Iterator<Item = (&'a String, Result<BudgetView>)> + 'a {
     cfg.claude.api_keys.iter().map(move |(name, key)| {
         let ledger = ledgers.read(name, key, now).map_err(|e| format!("{e:#}"));
-        (name, view(name, key, now, ledger, remote))
+        let earlier_h = cfg.tuning.pace_end_earlier_h(name);
+        (name, view(name, key, earlier_h, now, ledger, remote))
     })
 }
 
@@ -593,7 +872,7 @@ fn each_view<'a>(
 #[derive(Debug, Clone, PartialEq)]
 pub enum BudgetCommand {
     Show { json: bool },
-    Set { name: String, spent: f64 },
+    Set { name: String, reading: Reading },
     Clear { name: String },
 }
 
@@ -716,10 +995,11 @@ fn act(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32> {
-    let records = remote_of(remote, bus);
+    let read = remote_of(remote, bus);
+    let records = read.records();
     Ok(match cmd {
         BudgetCommand::Show { json } => {
-            let views = views(ctx.cfg, ctx.ledgers, ctx.now, records)?;
+            let views = views(ctx.cfg, ctx.ledgers, ctx.now, read)?;
             let profiles = flags_in_force(files, records, ctx.now);
             if *json {
                 let mut doc = serde_json::json!({
@@ -745,26 +1025,31 @@ fn act(
             }
             0
         }
-        BudgetCommand::Set { name, spent } => {
+        BudgetCommand::Set { name, reading } => {
             let key = key_of(ctx.cfg, name)?;
-            let remote_arg = match (remote, records) {
-                (Remote::Off, _) => None,
-                (_, records) => Some(records),
-            };
-            match ctx
-                .ledgers
-                .set_spent(name, key, ctx.now, *spent, remote_arg)
-            {
-                Ok(ledger) => {
-                    publish_level(bus, name, key, &ledger);
-                    writeln!(
-                        out,
-                        "{name}: {} spent set to ${spent:.2} (correction ${:.2})",
-                        ledger.month, ledger.adjust_usd
-                    )?;
+            match ctx.ledgers.set_spent(name, key, ctx.now, *reading, read) {
+                Ok(done) => {
+                    publish_level(bus, name, key, &done.ledger);
+                    for note in &done.notes {
+                        writeln!(out, "note: {note}")?;
+                    }
+                    let (month, adjust) = (&done.ledger.month, done.ledger.adjust_usd);
+                    let target = done.target_usd();
+                    if reading.at.is_some() && done.at < ctx.now {
+                        writeln!(
+                            out,
+                            "{name}: {month} spent set to ${target:.2} as of now (${:.2} at {:.0} plus ${:.2} charged here since) (correction ${adjust:.2})",
+                            done.spent_usd, done.at, done.after_usd
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "{name}: {month} spent set to ${target:.2} (correction ${adjust:.2})"
+                        )?;
+                    }
                     0
                 }
-                Err(e) if matches!(remote, Remote::Unavailable(_)) => {
+                Err(e) if matches!(read, RemoteRead::Unavailable) => {
                     writeln!(err, "ccc budget set: {e:#}")?;
                     1
                 }
@@ -832,6 +1117,28 @@ fn write_view(out: &mut dyn Write, name: &str, view: &BudgetView) -> Result<()> 
         view.unmeasured_turns,
         if view.in_budget() { "yes" } else { "no" }
     )?;
+    let gap = view.spent_usd - view.pace_usd;
+    writeln!(
+        out,
+        "  pace: ${:.2} now; line reaches ${:.2} at {:.0} (month ends {:.0}); ${:.2} {}",
+        view.pace_usd,
+        view.budget_usd - view.reserve_usd,
+        view.pace_end,
+        view.month_end,
+        gap.abs(),
+        if view.under_line() { "under" } else { "over" }
+    )?;
+    if let Some(c) = view.corrections.last() {
+        let figure = match c.remaining_usd {
+            Some(left) => format!("${left:.2} remaining (${:.2} spent)", c.spent_usd),
+            None => format!("${:.2} spent", c.spent_usd),
+        };
+        writeln!(
+            out,
+            "  corrected: at {:.0} the Platform showed {figure}; entered {:.0} on this host",
+            c.at, c.entered_at
+        )?;
+    }
     match &view.exhausted {
         None => writeln!(out, "  exhausted: no")?,
         Some(e) => writeln!(
@@ -904,6 +1211,13 @@ mod tests {
     }
 
     const NOW: &str = "2026-11-10T14:03:11Z";
+
+    fn spent(usd: f64) -> Reading {
+        Reading {
+            figure: Figure::Spent(usd),
+            at: None,
+        }
+    }
 
     #[test]
     fn charge_accumulates_and_counts_unmeasured_turns() {
@@ -1037,16 +1351,19 @@ mod tests {
         assert!(l.read("team", &k, ts(NOW)).is_err());
 
         let cfg = config_with(&k);
-        let v = views(&cfg, &l, ts(NOW), None).unwrap();
+        let v = views(&cfg, &l, ts(NOW), RemoteRead::Off).unwrap();
         let team = &v["team"];
         assert_eq!(team.local_usd, 0.0);
         assert!(team.ledger_error.as_deref().unwrap().contains("damaged"));
         assert!(!team.in_budget(), "unknown spend is not in budget");
 
-        let ledger = l.set_spent("team", &k, ts(NOW), 12.5, None).unwrap();
+        let ledger = l
+            .set_spent("team", &k, ts(NOW), spent(12.5), RemoteRead::Off)
+            .unwrap()
+            .ledger;
         assert_eq!(ledger.figure(), 12.5);
         assert_eq!(l.read("team", &k, ts(NOW)).unwrap().figure(), 12.5);
-        assert!(views(&cfg, &l, ts(NOW), None).unwrap()["team"].in_budget());
+        assert!(views(&cfg, &l, ts(NOW), RemoteRead::Off).unwrap()["team"].in_budget());
     }
 
     #[test]
@@ -1062,7 +1379,7 @@ mod tests {
             spend("ccc", "borg", "2026-10", 400.0),
         ];
         let err = l
-            .set_spent("team", &k, ts(NOW), 100.0, Some(None))
+            .set_spent("team", &k, ts(NOW), spent(100.0), RemoteRead::Unavailable)
             .unwrap_err();
         assert!(format!("{err:#}").contains("could not be read"));
         assert_eq!(l.read("team", &k, ts(NOW)).unwrap().adjust_usd, 0.0);
@@ -1072,21 +1389,323 @@ mod tests {
                 "team",
                 &k,
                 ts(NOW),
-                90.0,
-                Some(Some((remote.as_slice(), &me()))),
+                spent(90.0),
+                RemoteRead::Records(remote.as_slice(), &me()),
             )
-            .unwrap();
+            .unwrap()
+            .ledger;
         assert_eq!(ledger.adjust_usd, -10.0);
         let v = view(
             "team",
             &k,
+            0.0,
             ts(NOW),
             Ok(ledger),
-            Some((remote.as_slice(), &me())),
+            RemoteRead::Records(remote.as_slice(), &me()),
         )
         .unwrap();
         assert_eq!(v.spent_usd, 90.0);
-        assert!(l.set_spent("team", &k, ts(NOW), -1.0, None).is_err());
+        assert!(l
+            .set_spent("team", &k, ts(NOW), spent(-1.0), RemoteRead::Off)
+            .is_err());
+    }
+
+    fn reading(figure: Figure, at: &str) -> Reading {
+        Reading {
+            figure,
+            at: Some(ts(at)),
+        }
+    }
+
+    #[test]
+    fn charge_stamps_measured_turns_and_rollover_empties_charges_and_corrections() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let l = Ledgers::at(dir.path().to_path_buf());
+        let k = key("UTC");
+        l.charge("team", &k, ts("2026-11-10T10:00:00Z"), Some(1.5))
+            .unwrap();
+        l.charge("team", &k, ts("2026-11-10T11:00:00Z"), None)
+            .unwrap();
+        let ledger = l
+            .charge("team", &k, ts("2026-11-10T12:00:00Z"), Some(2.0))
+            .unwrap();
+        assert_eq!(
+            ledger.charges,
+            vec![
+                Charge {
+                    at: ts("2026-11-10T10:00:00Z"),
+                    usd: 1.5
+                },
+                Charge {
+                    at: ts("2026-11-10T12:00:00Z"),
+                    usd: 2.0
+                },
+            ]
+        );
+        l.set_spent("team", &k, ts(NOW), spent(5.0), RemoteRead::Off)
+            .unwrap();
+        assert_eq!(l.read("team", &k, ts(NOW)).unwrap().corrections.len(), 1);
+
+        let december = ts("2026-12-01T00:00:01Z");
+        let fresh = l.read("team", &k, december).unwrap();
+        assert!(fresh.charges.is_empty() && fresh.corrections.is_empty());
+        let charged = l.charge("team", &k, december, Some(0.25)).unwrap();
+        assert_eq!(
+            charged.charges,
+            vec![Charge {
+                at: december,
+                usd: 0.25
+            }]
+        );
+        assert!(charged.corrections.is_empty());
+    }
+
+    #[test]
+    fn a_ledger_without_charges_or_corrections_reads_and_charges() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let l = Ledgers::at(dir.path().to_path_buf());
+        let k = key("UTC");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("team.json"),
+            r#"{"v":1,"month":"2026-11","usd":12.0,"turns":3,"unmeasured_turns":0,
+                "adjust_usd":0.5,"exhausted":null,"cleared_at":null,
+                "updated_at":"2026-11-09T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let old = l.read("team", &k, ts(NOW)).unwrap();
+        assert_eq!((old.usd, old.figure()), (12.0, 12.5));
+        assert!(old.charges.is_empty() && old.corrections.is_empty());
+        let charged = l.charge("team", &k, ts(NOW), Some(1.0)).unwrap();
+        assert_eq!((charged.usd, charged.turns), (13.0, 4));
+        assert_eq!(
+            charged.charges,
+            vec![Charge {
+                at: ts(NOW),
+                usd: 1.0
+            }]
+        );
+        let text = std::fs::read_to_string(dir.path().join("team.json")).unwrap();
+        assert!(text.contains("\"charges\""), "{text}");
+    }
+
+    #[test]
+    fn set_at_a_time_adds_this_hosts_later_charges_and_records_the_correction() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let l = Ledgers::at(dir.path().to_path_buf());
+        let k = key("UTC");
+        l.charge("team", &k, ts("2026-11-10T13:00:00Z"), Some(4.0))
+            .unwrap();
+        // Stamped at T: not after it.
+        l.charge("team", &k, ts("2026-11-10T13:30:00Z"), Some(2.0))
+            .unwrap();
+        // Ended after T: counted whole, the part before T included.
+        l.charge("team", &k, ts("2026-11-10T13:45:00Z"), Some(3.0))
+            .unwrap();
+        l.charge("team", &k, ts("2026-11-10T14:00:00Z"), Some(1.0))
+            .unwrap();
+        let remote = vec![spend("ccc", "borg", "2026-11", 50.0)];
+        let done = l
+            .set_spent(
+                "team",
+                &k,
+                ts(NOW),
+                reading(Figure::Spent(100.0), "2026-11-10T13:30:00Z"),
+                RemoteRead::Records(remote.as_slice(), &me()),
+            )
+            .unwrap();
+        assert_eq!(done.at, ts("2026-11-10T13:30:00Z"));
+        assert_eq!((done.spent_usd, done.after_usd), (100.0, 4.0));
+        assert_eq!(done.target_usd(), 104.0);
+        // 104 now = 50 on borg + this host's 10 measured + the correction.
+        assert_eq!(done.ledger.adjust_usd, 44.0);
+        assert_eq!(
+            done.ledger.corrections,
+            vec![Correction {
+                entered_at: ts(NOW),
+                at: ts("2026-11-10T13:30:00Z"),
+                spent_usd: 100.0,
+                remaining_usd: None,
+                adjust_usd: 44.0,
+            }]
+        );
+        assert!(done.notes.is_empty(), "{:?}", done.notes);
+        let v = view(
+            "team",
+            &k,
+            0.0,
+            ts(NOW),
+            Ok(done.ledger),
+            RemoteRead::Records(remote.as_slice(), &me()),
+        )
+        .unwrap();
+        assert_eq!(v.spent_usd, 104.0);
+        assert_eq!(v.corrections.len(), 1);
+
+        // A later reading replaces the earlier one's effect.
+        let done = l
+            .set_spent("team", &k, ts(NOW), spent(80.0), RemoteRead::Off)
+            .unwrap();
+        assert_eq!(done.ledger.figure(), 80.0);
+        assert_eq!(done.ledger.corrections.len(), 2);
+        assert_eq!(done.ledger.corrections[1].at, ts(NOW));
+    }
+
+    #[test]
+    fn set_converts_remaining_and_refuses_readings_it_cannot_place() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let l = Ledgers::at(dir.path().to_path_buf());
+        let k = key("UTC");
+        let set = |r: Reading| l.set_spent("team", &k, ts(NOW), r, RemoteRead::Off);
+        let remaining = |usd: f64| Reading {
+            figure: Figure::Remaining(usd),
+            at: None,
+        };
+
+        let done = set(remaining(386.92)).unwrap();
+        approx(done.spent_usd, 420.0 - 386.92);
+        let c = done.ledger.corrections.last().copied().unwrap();
+        assert_eq!(c.remaining_usd, Some(386.92));
+        approx(c.spent_usd, 33.08);
+        // Overage: the Platform shows a negative remaining figure.
+        assert_eq!(set(remaining(-5.0)).unwrap().spent_usd, 425.0);
+        let err = format!("{:#}", set(remaining(420.01)).unwrap_err());
+        assert!(
+            err.contains("--remaining $420.01 is above team's budget_usd $420.00"),
+            "{err}"
+        );
+        assert!(set(remaining(f64::NAN)).is_err());
+
+        let err = format!(
+            "{:#}",
+            set(reading(Figure::Spent(1.0), "2026-11-10T14:03:12Z")).unwrap_err()
+        );
+        assert!(err.contains("is after now"), "{err}");
+        let err = format!(
+            "{:#}",
+            set(reading(Figure::Spent(1.0), "2026-10-31T23:59:59Z")).unwrap_err()
+        );
+        assert!(
+            err.contains("is before team's month 2026-11 began"),
+            "{err}"
+        );
+        set(reading(Figure::Spent(1.0), "2026-11-01T00:00:00Z")).unwrap();
+        // Refusals change nothing.
+        assert_eq!(l.read("team", &k, ts(NOW)).unwrap().corrections.len(), 3);
+
+        // The month's start is in reset_tz.
+        let ny = key("America/New_York");
+        let at_ny = |at: &str| {
+            l.set_spent(
+                "ny",
+                &ny,
+                ts(NOW),
+                reading(Figure::Spent(1.0), at),
+                RemoteRead::Off,
+            )
+        };
+        assert!(at_ny("2026-11-01T03:59:59Z").is_err());
+        at_ny("2026-11-01T04:00:00Z").unwrap();
+    }
+
+    #[test]
+    fn set_notes_other_hosts_charged_since_the_reading_and_untimed_spend() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let l = Ledgers::at(dir.path().to_path_buf());
+        let k = key("UTC");
+        let at = "2026-11-10T12:00:00Z";
+        let updated = |mut s: AccountSpend, t: &str| {
+            s.updated_at = ts(t);
+            s
+        };
+        let remote = vec![
+            updated(spend("ccc", "borg", "2026-11", 5.0), "2026-11-10T13:00:00Z"),
+            updated(spend("brenn", "zeus", "2026-11", 7.0), at),
+            updated(
+                spend("ccc", "atlas", "2026-11", 9.0),
+                "2026-11-10T13:00:00Z",
+            ),
+            updated(spend("ccc", "hera", "2026-10", 9.0), "2026-11-10T13:00:00Z"),
+            // A host with no turns this month whose record changed after the
+            // reading.
+            to_account_spend(
+                "team",
+                &k,
+                &l.read("never", &k, ts(NOW)).unwrap(),
+                &Identity {
+                    publisher: "ccc".into(),
+                    host: "idle".into(),
+                },
+            ),
+        ];
+        assert!(remote[4].updated_at > ts(at), "{:?}", remote[4]);
+        let with = RemoteRead::Records(remote.as_slice(), &me());
+        let done = l
+            .set_spent("team", &k, ts(NOW), reading(Figure::Spent(20.0), at), with)
+            .unwrap();
+        assert_eq!(
+            done.notes,
+            vec![
+                "ccc/borg has charged team since 2026-11-10T12:00:00Z (its record changed at \
+                 2026-11-10T13:00:00Z); its spend after 2026-11-10T12:00:00Z is not known here \
+                 and is not counted"
+                    .to_string()
+            ]
+        );
+        // Without --at no record is after the reading.
+        let done = l.set_spent("team", &k, ts(NOW), spent(20.0), with).unwrap();
+        assert!(done.notes.is_empty(), "{:?}", done.notes);
+
+        // A ledger with spend no charge accounts for: noted when the reading
+        // precedes the first timed charge.
+        std::fs::write(
+            dir.path().join("old.json"),
+            r#"{"v":1,"month":"2026-11","usd":12.0,"turns":3,"unmeasured_turns":0,
+                "adjust_usd":0.0,"exhausted":null,"cleared_at":null,
+                "updated_at":"2026-11-09T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let set_old = |at: Option<&str>| {
+            l.set_spent(
+                "old",
+                &k,
+                ts(NOW),
+                Reading {
+                    figure: Figure::Spent(20.0),
+                    at: at.map(ts),
+                },
+                RemoteRead::Off,
+            )
+            .unwrap()
+            .notes
+        };
+        let untimed = "old's turns before 2026-11-10T13:00:00Z were charged by an earlier ccc \
+                       without times; they are counted as before 2026-11-10T12:00:00Z";
+        // No timed charge yet: every untimed turn is before now.
+        assert_eq!(
+            set_old(Some(at)),
+            vec![untimed.replace("2026-11-10T13:00:00Z", "2026-11-10T14:03:11Z")]
+        );
+        assert!(set_old(None).is_empty());
+        l.charge("old", &k, ts("2026-11-10T13:00:00Z"), Some(1.0))
+            .unwrap();
+        assert_eq!(set_old(Some(at)), vec![untimed.to_string()]);
+        assert!(set_old(Some("2026-11-10T13:00:00Z")).is_empty());
+        // All spend timed: no note.
+        let k2 = key("UTC");
+        l.charge("new", &k2, ts("2026-11-10T13:00:00Z"), Some(1.0))
+            .unwrap();
+        let notes = l
+            .set_spent(
+                "new",
+                &k2,
+                ts(NOW),
+                reading(Figure::Spent(2.0), at),
+                RemoteRead::Off,
+            )
+            .unwrap()
+            .notes;
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
@@ -1111,9 +1730,10 @@ mod tests {
         let v = view(
             "team",
             &k,
+            0.0,
             ts(NOW),
             Ok(ledger),
-            Some((ahead.as_slice(), &me())),
+            RemoteRead::Records(ahead.as_slice(), &me()),
         )
         .unwrap();
         assert!(v.exhausted.is_none());
@@ -1136,6 +1756,8 @@ mod tests {
             )),
             cleared_at: Some(ts("2026-11-09T00:00:00Z")),
             updated_at: ts(NOW),
+            charges: Vec::new(),
+            corrections: Vec::new(),
         };
         let s = to_account_spend("team", &k, &ledger, &me());
         assert_eq!(s.account, "team");
@@ -1169,9 +1791,10 @@ mod tests {
         let v = view(
             "team",
             &k,
+            0.0,
             ts(NOW),
             Ok(local(10.0)),
-            Some((remote.as_slice(), &me())),
+            RemoteRead::Records(remote.as_slice(), &me()),
         )
         .unwrap();
         assert_eq!(v.spent_usd, 52.5);
@@ -1190,9 +1813,10 @@ mod tests {
         let v = view(
             "team",
             &k,
+            0.0,
             ts(NOW),
             Ok(local(10.0)),
-            Some((near.as_slice(), &me())),
+            RemoteRead::Records(near.as_slice(), &me()),
         )
         .unwrap();
         assert!(!v.in_budget(), "400 is not below 420 - 20");
@@ -1205,9 +1829,10 @@ mod tests {
         let v = view(
             "team",
             &k,
+            0.0,
             ts(NOW),
             Ok(local(0.0)),
-            Some((std::slice::from_ref(&flag), &me())),
+            RemoteRead::Records(std::slice::from_ref(&flag), &me()),
         )
         .unwrap();
         assert!(v.exhausted.is_some());
@@ -1218,9 +1843,10 @@ mod tests {
         let v = view(
             "team",
             &k,
+            0.0,
             ts(NOW),
             Ok(local(0.0)),
-            Some((both.as_slice(), &me())),
+            RemoteRead::Records(both.as_slice(), &me()),
         )
         .unwrap();
         assert!(v.exhausted.is_none());
@@ -1232,9 +1858,10 @@ mod tests {
         let v = view(
             "team",
             &k,
+            0.0,
             ts(NOW),
             Ok(local(0.0)),
-            Some((last_month.as_slice(), &me())),
+            RemoteRead::Records(last_month.as_slice(), &me()),
         )
         .unwrap();
         assert!(v.exhausted.is_none());
@@ -1244,8 +1871,144 @@ mod tests {
     #[test]
     fn remote_unavailable_yields_the_local_figure() {
         let k = key("UTC");
-        let v = view("team", &k, ts(NOW), Ok(local(7.0)), None).unwrap();
+        let v = view("team", &k, 0.0, ts(NOW), Ok(local(7.0)), RemoteRead::Off).unwrap();
         assert_eq!((v.spent_usd, v.remote), (7.0, false));
+    }
+
+    fn approx(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
+    #[test]
+    fn the_pace_line_runs_from_the_month_start_to_its_end_less_the_offset() {
+        // 420 budget less 20 reserve: 400 spendable over November's 720 h.
+        let k = key("UTC");
+        let at = |earlier_h: f64, now: &str| pace_line(&k, earlier_h, ts(now)).unwrap();
+
+        let start = at(0.0, "2026-11-01T00:00:00Z");
+        assert_eq!(start.pace_usd, 0.0);
+        assert_eq!(start.month_end, ts("2026-12-01T00:00:00Z"));
+        assert_eq!(start.pace_end, ts("2026-12-01T00:00:00Z"));
+        approx(at(0.0, "2026-11-16T00:00:00Z").pace_usd, 200.0);
+
+        // A 24 h offset ends the line a day early and raises it meanwhile.
+        let early = at(24.0, "2026-11-16T00:00:00Z");
+        assert_eq!(early.pace_end, ts("2026-11-30T00:00:00Z"));
+        assert_eq!(early.month_end, ts("2026-12-01T00:00:00Z"));
+        approx(early.pace_usd, 400.0 * 360.0 / 696.0);
+        assert_eq!(at(24.0, "2026-11-30T00:00:00Z").pace_usd, 400.0);
+        assert_eq!(at(24.0, "2026-11-30T12:00:00Z").pace_usd, 400.0);
+        assert!(at(0.0, "2026-11-30T23:59:59Z").pace_usd < 400.0);
+        assert_eq!(at(671.9, "2026-11-28T00:00:00Z").pace_usd, 400.0);
+
+        // The reserve is not on the line.
+        let mut no_reserve = key("UTC");
+        no_reserve.reserve_usd = 0.0;
+        approx(
+            pace_line(&no_reserve, 0.0, ts("2026-11-16T00:00:00Z"))
+                .unwrap()
+                .pace_usd,
+            210.0,
+        );
+    }
+
+    #[test]
+    fn the_pace_line_follows_the_zoned_month_through_a_dst_change() {
+        // New York's November 2026 starts in EDT and ends in EST: 721 h.
+        let k = key("America/New_York");
+        let start = pace_line(&k, 0.0, ts("2026-11-01T04:00:00Z")).unwrap();
+        assert_eq!(start.pace_usd, 0.0);
+        assert_eq!(start.month_end, ts("2026-12-01T05:00:00Z"));
+        let mid = pace_line(&k, 0.0, ts("2026-11-16T04:30:00Z")).unwrap();
+        approx(mid.pace_usd, 200.0);
+        // Before the zone's month starts it is still October there.
+        let october = pace_line(&k, 0.0, ts("2026-11-01T03:00:00Z")).unwrap();
+        assert_eq!(october.month_end, ts("2026-11-01T04:00:00Z"));
+    }
+
+    #[test]
+    fn under_line_and_on_pace_read_the_line_the_budget_and_the_broker() {
+        let k = key("UTC");
+        let mid = "2026-11-16T00:00:00Z";
+        let at = |spent: f64, read: RemoteRead<'_>| {
+            view(
+                "team",
+                &k,
+                0.0,
+                ts(mid),
+                Ok(Ledger {
+                    usd: spent,
+                    ..Ledger::empty("2026-11".into(), ts(mid))
+                }),
+                read,
+            )
+            .unwrap()
+        };
+        let line = at(0.0, RemoteRead::Off).pace_usd;
+        approx(line, 200.0);
+
+        let equal = at(line, RemoteRead::Off);
+        assert!(!equal.under_line());
+        assert!(!equal.on_pace());
+        assert!(equal.in_budget());
+        assert_eq!(
+            equal.pace_reason(),
+            format!("over its pace line: ${line:.2} of ${line:.2}")
+        );
+
+        let below = at(line - 0.01, RemoteRead::Off);
+        assert!(below.under_line());
+        assert!(below.on_pace());
+        assert!(!below.broker_unreadable);
+        assert!(!below.remote);
+
+        let unread = at(1.0, RemoteRead::Unavailable);
+        assert!(unread.broker_unreadable);
+        assert!(!unread.remote);
+        assert!(unread.under_line() && unread.in_budget());
+        assert!(!unread.on_pace());
+        assert_eq!(
+            unread.pace_reason(),
+            "spend on other hosts unknown (the broker could not be read)"
+        );
+
+        let records = Vec::new();
+        let read = at(1.0, RemoteRead::Records(&records, &me()));
+        assert!(read.remote && !read.broker_unreadable);
+        assert!(read.on_pace());
+
+        // Not in budget: never on pace, whatever the line.
+        let mut flagged_view = at(1.0, RemoteRead::Off);
+        flagged_view.exhausted = Some(Exhausted::new(ts(mid), None, None));
+        assert!(flagged_view.under_line());
+        assert!(!flagged_view.on_pace());
+        let mut spent_out = at(400.0, RemoteRead::Off);
+        spent_out.pace_usd = 500.0;
+        assert!(spent_out.under_line() && !spent_out.in_budget());
+        assert!(!spent_out.on_pace());
+    }
+
+    #[test]
+    fn each_view_takes_the_offset_from_tuning() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let l = Ledgers::at(dir.path().to_path_buf());
+        let mut cfg = config_with(&key("UTC"));
+        let mid = ts("2026-11-16T00:00:00Z");
+        let v = views(&cfg, &l, mid, RemoteRead::Off).unwrap();
+        assert_eq!(v["team"].pace_end, ts("2026-12-01T00:00:00Z"));
+        cfg.tuning = cfg.tuning.overlay(&crate::tuning::TuningLayer {
+            accounts: BTreeMap::from([(
+                "team".to_string(),
+                crate::tuning::AccountLayer {
+                    pace_end_earlier_h: Some(24.0),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        });
+        let v = views(&cfg, &l, mid, RemoteRead::Off).unwrap();
+        assert_eq!(v["team"].pace_end, ts("2026-11-30T00:00:00Z"));
+        approx(v["team"].pace_usd, 400.0 * 360.0 / 696.0);
     }
 
     fn config_with(k: &ApiKeyConfig) -> Config {
@@ -1304,7 +2067,7 @@ mod tests {
         assert!(text.contains("team: exhausted flag cleared"), "{text}");
         let text = run(BudgetCommand::Set {
             name: "team".into(),
-            spent: 150.0,
+            reading: spent(150.0),
         });
         assert!(text.contains("correction $12.58"), "{text}");
         let text = run(BudgetCommand::Show { json: false });
@@ -1318,7 +2081,7 @@ mod tests {
             &ctx,
             &BudgetCommand::Set {
                 name: "team".into(),
-                spent: -1.0,
+                reading: spent(-1.0),
             },
             &mut out,
             &mut err,
@@ -1338,6 +2101,102 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("no API key named"));
+    }
+
+    #[test]
+    fn budget_shows_the_pace_line_and_the_latest_correction_and_sets_at_a_time() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let l = Ledgers::at(dir.path().to_path_buf());
+        let k = ApiKeyConfig::new("/k", 555.0, &["*"]);
+        let mut cfg = config_with(&k);
+        cfg.tuning = cfg.tuning.overlay(&crate::tuning::TuningLayer {
+            accounts: BTreeMap::from([(
+                "team".to_string(),
+                crate::tuning::AccountLayer {
+                    pace_end_earlier_h: Some(24.0),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        });
+        let open_bus = || -> Box<dyn Bus> { Box::new(crate::bus::NoBus) };
+        let ctx = BudgetCtx {
+            cfg: &cfg,
+            ledgers: &l,
+            limits: &Limits::at(l.dir.join("limits")),
+            now: ts("2026-12-09T21:41:00Z"),
+            open_bus: &open_bus,
+        };
+        let run = |cmd: BudgetCommand| {
+            let mut out = Vec::new();
+            let code = budget_with(&ctx, &cmd, &mut out, &mut Vec::new()).unwrap();
+            assert_eq!(code, 0);
+            String::from_utf8(out).unwrap()
+        };
+        l.charge("team", &k, ts("2026-12-09T10:00:00Z"), Some(160.0))
+            .unwrap();
+        l.charge("team", &k, ts("2026-12-09T21:35:00Z"), Some(1.0))
+            .unwrap();
+
+        let line = "  pace: $164.71 now; line reaches $555.00 at 2026-12-31T00:00:00Z \
+                    (month ends 2027-01-01T00:00:00Z); ";
+        let text = run(BudgetCommand::Show { json: false });
+        assert!(text.contains(&format!("{line}$3.71 under\n")), "{text}");
+        assert!(!text.contains("corrected:"), "{text}");
+
+        let text = run(BudgetCommand::Set {
+            name: "team".into(),
+            reading: reading(Figure::Remaining(387.92), "2026-12-09T21:30:00Z"),
+        });
+        assert_eq!(
+            text,
+            "team: 2026-12 spent set to $168.08 as of now ($167.08 at 2026-12-09T21:30:00Z \
+             plus $1.00 charged here since) (correction $7.08)\nspend: this host only\n"
+        );
+        let text = run(BudgetCommand::Show { json: false });
+        assert!(text.contains(&format!("{line}$3.37 over\n")), "{text}");
+        assert!(
+            text.contains(
+                "  corrected: at 2026-12-09T21:30:00Z the Platform showed $387.92 remaining \
+                 ($167.08 spent); entered 2026-12-09T21:41:00Z on this host\n"
+            ),
+            "{text}"
+        );
+
+        // An --at of now reads as a plain set; the line shows the latest entry.
+        let text = run(BudgetCommand::Set {
+            name: "team".into(),
+            reading: reading(Figure::Spent(170.0), "2026-12-09T21:41:00Z"),
+        });
+        assert!(
+            text.starts_with("team: 2026-12 spent set to $170.00 (correction $9.00)\n"),
+            "{text}"
+        );
+        let text = run(BudgetCommand::Show { json: false });
+        assert!(
+            text.contains(
+                "  corrected: at 2026-12-09T21:41:00Z the Platform showed $170.00 spent; \
+                 entered 2026-12-09T21:41:00Z on this host\n"
+            ),
+            "{text}"
+        );
+
+        let json: serde_json::Value =
+            serde_json::from_str(&run(BudgetCommand::Show { json: true })).unwrap();
+        let team = &json["api_keys"]["team"];
+        approx(
+            team["pace_usd"].as_f64().unwrap(),
+            555.0 * (213.0 + 41.0 / 60.0) / 720.0,
+        );
+        assert_eq!(team["pace_end"], "2026-12-31T00:00:00Z");
+        assert_eq!(team["month_end"], "2027-01-01T00:00:00Z");
+        assert_eq!(team["broker_unreadable"], false);
+        let corrections = team["corrections"].as_array().unwrap();
+        assert_eq!(corrections.len(), 2);
+        assert_eq!(corrections[0]["at"], "2026-12-09T21:30:00Z");
+        assert_eq!(corrections[0]["remaining_usd"], 387.92);
+        assert_eq!(corrections[1]["remaining_usd"], serde_json::Value::Null);
+        assert_eq!(corrections[1]["spent_usd"], 170.0);
     }
 
     #[test]
@@ -1565,7 +2424,7 @@ mod tests {
             &ctx,
             &BudgetCommand::Set {
                 name: "team".into(),
-                spent: -1.0,
+                reading: spent(-1.0),
             },
             &mut out,
             &mut err,
@@ -1662,7 +2521,7 @@ mod tests {
         l.charge("team", &k, ts(NOW), Some(10.0)).unwrap();
         let set = || BudgetCommand::Set {
             name: "team".into(),
-            spent: 100.0,
+            reading: spent(100.0),
         };
 
         let down = Arc::new(RecordingBus::new(
@@ -1693,6 +2552,50 @@ mod tests {
             _ => None,
         });
         assert_eq!(put.map(|s| s.usd), Some(70.0));
+    }
+
+    #[test]
+    fn budget_set_at_prints_a_note_for_each_host_that_charged_since_the_reading() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let l = Ledgers::at(dir.path().to_path_buf());
+        let k = key("UTC");
+        let cfg = config_with(&k);
+        let at = "2026-11-10T12:00:00Z";
+        let host = |name: &str| Identity {
+            publisher: "ccc".into(),
+            host: name.into(),
+        };
+        let other = Ledgers::at(dir.path().join("borg"));
+        let charged = other
+            .charge("team", &k, ts("2026-11-10T13:00:00Z"), Some(5.0))
+            .unwrap();
+        let idle = other.read("never", &k, ts(NOW)).unwrap();
+        let bus = Arc::new(RecordingBus::new(
+            "ccc",
+            "atlas",
+            Remote::Records(vec![
+                to_account_spend("team", &k, &charged, &host("borg")),
+                to_account_spend("team", &k, &idle, &host("idle")),
+            ]),
+        ));
+        let (code, out, _) = run_on(
+            &cfg,
+            &l,
+            &bus,
+            BudgetCommand::Set {
+                name: "team".into(),
+                reading: reading(Figure::Spent(20.0), at),
+            },
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            out,
+            "note: ccc/borg has charged team since 2026-11-10T12:00:00Z (its record changed at \
+             2026-11-10T13:00:00Z); its spend after 2026-11-10T12:00:00Z is not known here and \
+             is not counted\n\
+             team: 2026-11 spent set to $20.00 as of now ($20.00 at 2026-11-10T12:00:00Z plus \
+             $0.00 charged here since) (correction $15.00)\n"
+        );
     }
 
     #[test]
@@ -1748,6 +2651,7 @@ mod tests {
         assert_eq!(json["remote"], false);
         assert_eq!(json["broker_error"], "timed out");
         assert_eq!(json["api_keys"]["team"]["spent_usd"], 10.0);
+        assert_eq!(json["api_keys"]["team"]["broker_unreadable"], true);
         assert_eq!(
             err,
             "note: account spend not read from the broker: timed out\n"
@@ -1795,6 +2699,14 @@ mod tests {
         );
         let v = &bus_accounts(&cfg, &env, ts(NOW), &flag).keys["team"];
         assert!(v.exhausted.is_some() && !v.in_budget(), "{v:?}");
+
+        let down = RecordingBus::new("ccc", "atlas", Remote::Unavailable("down".into()));
+        let v = &bus_accounts(&cfg, &env, ts(NOW), &down).keys["team"];
+        assert_eq!(
+            (v.spent_usd, v.remote, v.broker_unreadable),
+            (10.0, false, true)
+        );
+        assert!(v.under_line() && !v.on_pace(), "{v:?}");
     }
 
     #[test]
@@ -1875,5 +2787,19 @@ mod tests {
             Accounts::default()
         );
         assert!(none.calls().is_empty());
+    }
+
+    #[test]
+    fn remote_read_without_identity_is_unavailable() {
+        let bus = crate::bus::NoBus;
+        assert!(matches!(remote_of(&Remote::Off, &bus), RemoteRead::Off));
+        assert!(matches!(
+            remote_of(&Remote::Records(Vec::new()), &bus),
+            RemoteRead::Unavailable
+        ));
+        assert!(matches!(
+            remote_of(&Remote::Unavailable("down".into()), &bus),
+            RemoteRead::Unavailable
+        ));
     }
 }

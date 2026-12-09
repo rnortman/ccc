@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+- **New: an API key can take chosen models ahead of subscription quota, at
+  a monthly pace.** Until now an API key was only a last resort, used when no
+  subscription account could take a turn. A key can now name models it
+  should take first, while it is under a pace line that spreads its monthly
+  budget evenly across the month:
+
+  ```toml
+  [claude.api_keys.team]
+  ahead_models = ["*fable*"]   # default []: the key is a last resort only
+  pace_end_earlier_h = 24.0    # default 0; the line reaches the budget this long before month end
+  ```
+
+  The pace line starts at 0 at the start of the month (in the key's
+  `reset_tz`) and rises to `budget_usd - reserve_usd` at
+  `pace_end_earlier_h` hours before the month ends, so the key runs out just
+  before the refill rather than leaving money unused. While the key's spend
+  across every host is below the line, every turn on an `ahead_models` model
+  goes to the key, even with quota left on every profile. Over the line those
+  turns go to the profiles until the line catches up. As a last resort the
+  key still takes `ahead_models` work whenever it is in budget, but takes
+  other models only while under its line. None of this happens until a key
+  names models in `ahead_models`; with the default empty list selection is
+  unchanged.
+
+  `ccc which` shows the line and whether the key goes ahead, e.g.
+  `api-key team: month 2026-12 spent $168.08 of $555.00 reserve $0.00 pace
+  $164.71 (line ends 2026-12-31T00:00:00Z) exhausted -; models match: yes;
+  ahead: no (over its pace line: $168.08 of $164.71); would be used: no (a
+  profile can take the work)`; `--json` adds `pace_usd`, `pace_end`,
+  `month_end`, `broker_unreadable`, `ahead_models_match`, `ahead` and
+  `ahead_reason`, and its `stage` can now be `api-key-paced`. `ccc budget`
+  shows a `pace:` line under each key.
+
+  Details: this is a new selection stage, `api-key-paced`. It always runs
+  first and may not be named in `stage_order` (such a config is refused at
+  load). When the MQTT usage broker is configured but cannot be read, other
+  hosts' spend on the key is unknown, so the stage passes every key over. It
+  reads no subscription usage data, so it decides the same when the usage
+  daemon is down: an under-line key then takes `ahead_models` turns even
+  though a profile is available. The line follows the calendar month in
+  `reset_tz` (default UTC); if you are unsure which zone the Platform's month
+  uses, a `pace_end_earlier_h` of 14 or more ends the line before month end
+  in any zone.
+
+- **New: `ccc budget set` takes the console's remaining figure and the time
+  you read it.** `ccc budget set team --remaining 386.92 --at
+  2026-12-09T21:30:00Z` records that the Platform console showed $386.92
+  left of the key's monthly budget at that time; spend this host charged
+  after it is added on top. `--at` needs a time zone offset (`Z` or e.g. `-05:00`)
+  and defaults to now. `--spent` still works, with or without `--at`. The
+  ledger now keeps a timed list of charges and the corrections made (older
+  ledgers still read; spend from before the upgrade has no times), and
+  `ccc budget` shows the latest correction as a `corrected:` line. Other
+  hosts' spend between the reading and the command is not counted, and
+  `set` names each host that may have some: log a reading soon after taking
+  it.
+
 ## 0.10.0 — 2026-12-07
 
 - **New: an interactive reserve, so you can still start `ccc launch` when

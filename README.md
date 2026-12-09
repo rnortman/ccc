@@ -344,6 +344,8 @@ key_file = "~/.config/ccc/keys/team.key"
 budget_usd = 420.0
 models = ["*fable*"]
 weight = 2.0                # 1e-6 to 1e6; default 1; orders keys among themselves
+ahead_models = []           # globs; a match is tried ahead of quota under the pace line; empty: last resort only
+pace_end_earlier_h = 0.0    # 0 <= h < 672; the pace line reaches the budget this long before month end
 
 [mqtt]                      # absent: the usage client's own config discovery
 config = "~/.config/claude-usage-mqtt/config.toml"
@@ -532,7 +534,8 @@ otherwise:    score = weight × gate5 × max(0, (100 - util_g) - ratio × (100 -
 either:       score = 0 when hold_i > 0 and hold_i >= 100 - util_g
 
 tier    = 1 if gate5 == 1 and score > 0, else 2
-stages  = quota, then the rest of stage_order, then interactive-reserve:
+stages  = api-key-paced, quota, then the rest of stage_order, then interactive-reserve:
+          api-key-paced        an API key under its pace line whose ahead_models match the model
           quota                a profile scoring > 0 with both reserves in force
           api-key              an API key that may be spent (see "API key accounts")
           fable-reserve        a profile scoring > 0 once the Fable reserve is ignored
@@ -563,6 +566,10 @@ when it zeroes every usable candidate, the default
 and spends the reserve only when no key takes the turn, while
 `["quota", "fable-reserve", "api-key"]` spends the reserve first and leaves
 the keys last. `quota` must come first and every stage must be named once.
+`api-key-paced` always comes before `quota` and may not be named in
+`stage_order`; it takes nothing until a key names models in `ahead_models`
+(see "API key accounts"), so with none named the `api-key` stage spends a key
+only when no profile has quota outside the Fable reserve.
 Either way the reserve is spent only for non-Fable work, only with
 `reserve_general_for_fable = true`, and only on a profile that scores above
 zero without it; its rows carry the note `scored without the Fable reserve (it
@@ -574,9 +581,9 @@ which always comes after every stage in `stage_order` and may not be named in
 it (see "Interactive reserve"). A row
 the reserve alone zeroed says `general quota is held for Fable` where another
 zero row says `weekly score is zero`; `ccc which --json` names the stage that
-supplied the account in its top-level `stage` (`quota`, `api-key`,
-`fable-reserve`, `interactive-reserve`, or `null` when none did and the last
-resort below chose).
+supplied the account in its top-level `stage` (`api-key-paced`, `quota`,
+`api-key`, `fable-reserve`, `interactive-reserve`, or `null` when none did and
+the last resort below chose).
 When no stage supplies an account, the best usable profile takes the turn,
 else preference order does. A profile is excluded outright when it carries an
 exhausted flag for a bucket the model draws on (see "Usage limits"), its auth
@@ -833,9 +840,11 @@ it is the way to test an account.
 
 A Claude Platform API key with a monthly dollar budget — a Team plan's
 included API credit, say — can sit beside the subscription profiles. By
-default it is the stage before the Fable reserve: `ccc` spends it only when no
-profile can take a turn without spending general quota the Fable bucket
-needs, keeps its own
+default it is a last resort, the stage before the Fable reserve: `ccc` spends
+it only when no profile can take a turn without spending general quota the
+Fable bucket needs. A key that names models in `ahead_models` is also tried
+ahead of every profile for those models, at a monthly pace (see "Ahead of
+quota, at a pace" below). Either way `ccc` keeps its own
 estimate of what the key has spent this month, and stops using it when that
 estimate reaches the budget or when the Platform refuses a turn for spend.
 
@@ -848,6 +857,8 @@ reserve_usd = 20.0                         # default 0; stop this far short of t
 reset_tz = "UTC"                           # default "UTC"; IANA zone of the monthly refill
 exhausted_patterns = ["*credit balance is too low*"]   # default as shown; globs over a failed turn's message
 weight = 2.0                               # default 1; 1e-6 to 1e6; keys are tried by weight, highest first
+ahead_models = ["*fable*"]                 # default []; globs over the resolved model tried ahead of quota
+pace_end_earlier_h = 24.0                  # default 0; 0 <= h < 672; the pace line ends this long before month end
 
 [[claude.api_keys.team.by_model]]          # first match wins; weight only
 models = ["*opus*"]                        # required, non-empty
@@ -878,12 +889,60 @@ direction. The trust marker goes to `$HOME/.claude.json`. A key file that is
 missing, not mode 0600 or not exactly one non-empty line fails the turn with
 exit 2 before anything runs.
 
+**Ahead of quota, at a pace.** Nothing in this paragraph happens until a key
+names models in `ahead_models`; with the default empty list the key is a last
+resort only. Each key has a pace line: it starts at 0 at the start of the
+calendar month in `reset_tz` and rises evenly to `budget_usd - reserve_usd`
+at `pace_end_earlier_h` hours before the month's end, then stays there. So
+with `pace_end_earlier_h = 24` the line reaches the spendable budget a day
+before the month ends, and the key is spent out just before the refill rather
+than leaving money unused. In a month of 744 hours, a $555 budget with no
+reserve and a 24-hour offset rises at $555 / 720 h, about $0.77 an hour. The
+line follows the calendar month in `reset_tz`; a Platform cycle anchored
+elsewhere makes it wrong, as it makes the ledger's month wrong. A zone's
+midnight lies within 14 hours of UTC midnight, so an offset of at least 14
+hours ends the line before the month's end whatever zone the Platform uses.
+
+Before any profile is scored for a turn, the `api-key-paced` stage tries the
+keys whose `ahead_models` match the model, in the order below, and takes the
+first that passes the same gates as the `api-key` stage (not set aside, key
+file present, `models` matching — a model `ahead_models` matches but `models`
+does not never goes to the key), is in budget, and is **under its pace line**:
+its spent figure across every host is below the line. With the bus on and the
+broker unreadable, the other hosts' spend is unknown and the stage passes the
+key over; with the bus off the host's own ledger is the whole picture. The
+note reads `API key <name> takes <model> ahead of quota: $<spent> of $<pace>
+pace line ($<budget> budget, line ends <time>)`. This stage spends money:
+for an `ahead_models` model, on every selection while the all-hosts spend is
+below the line, even with every profile full of quota. It reads no usage data,
+so it decides the same when the broker or the usage daemon is down. A
+continuation after a usage limit and every `ccc resume` turn go through it
+too, so a session moves to the key while it is under its line and back to a
+profile when it is over. Selection for `ccc launch` never runs it.
+
+As a last resort a key with `ahead_models` is paced for other models only: in
+the `api-key` stage it takes an `ahead_models` model whenever it is in
+budget, above the line or not, so a long dry spell can spend the key before
+the month's end; it takes any other model only while under its line, and is
+otherwise passed over with `over its pace line: $<spent> of $<pace>; the line
+is kept for ahead_models`. Spend above the line keeps the paced stage from
+taking the key until the line catches up.
+
+Each selection reads spend at that moment and turns in flight are not
+counted, so several turns selected together while the key is just under its
+line all take it, and spend can end above the line by their cost; the key is
+then passed over until the line catches up. No stage spends past
+`budget_usd - reserve_usd`, and `reserve_usd` remains the allowance for turns
+in flight.
+
 **When a key is spent.** `--profile <key>` on `ccc run` or `ccc resume` runs
 the turn on that key, with no selection, no budget check and no exhausted
 check; the turn is still charged and can still raise the exhausted flag.
-Without `--profile`, a key is considered whenever no profile can take the
-turn, which means no profile scores above zero with the Fable reserve in
-force. A profile whose general remainder is all held for Fable cannot take
+Without `--profile`, besides the `api-key-paced` stage above, a key is
+considered in the `api-key` stage whenever no profile can take the turn,
+which means no profile scores above zero with the Fable reserve in force; a
+key with `ahead_models` takes a model outside them there only while under its
+pace line. A profile whose general remainder is all held for Fable cannot take
 it (`general quota is held for Fable`); with
 `stage_order = ["quota", "fable-reserve", "api-key"]` such a profile spends
 the reserve first, as before, and the key is considered only when no profile
@@ -898,7 +957,8 @@ stale, carried-forward or missing reading all mean a profile cannot take it.
 The one exception is when the usage data is unavailable entirely (broker
 unreachable, daemon offline) and some profile has no exhausted flag for the
 model: then no key is considered and selection falls back to preference order
-among the unflagged profiles. When every profile is flagged, the flags —
+among the unflagged profiles. That exception governs the `api-key` stage
+only: the `api-key-paced` stage reads no usage data. When every profile is flagged, the flags —
 read from this host's own files whether or not the broker answers — say no
 profile can take the turn, and a key is considered as usual.
 
@@ -955,10 +1015,19 @@ through `--profile`.
 `ccc which <type>` prints one line per key under the candidate table, in name
 order — the key's weight when it is not 1 (`api-key team weight 2: …`, with
 ` (by_model rule <n>)` when a rule set it), month, spent, budget, reserve,
-exhausted flag, whether `models` matches, and `would be used: yes|no
-(<reason>)`, where a key passed over because a heavier or earlier one was
-taken reads `key <name> was taken first` — and `--json` carries the same,
-`weight` included, under `api_keys`. It reads the budget each time, which with the bus enabled
+`pace $<line now> (line ends <time>)`, exhausted flag, whether `models`
+matches, `ahead: yes|no (<reason>)` for whether the `api-key-paced` stage
+took it (`ahead: -` when `ahead_models` is empty), and `would be used:
+yes|no (<reason>)`, where a key passed over because a heavier or earlier one
+was taken reads `key <name> was taken first` — and `--json` carries the same,
+`weight` included, under `api_keys`, with `pace_usd`, `pace_end`,
+`month_end`, `broker_unreadable`, `ahead_models_match`, `ahead` and
+`ahead_reason`. For example:
+
+```
+api-key team: month 2026-12 spent $168.08 of $555.00 reserve $0.00 pace $164.71 (line ends 2026-12-31T00:00:00Z) exhausted -; models match: yes; ahead: no (over its pace line: $168.08 of $164.71); would be used: no (a profile can take the work)
+```
+ It reads the budget each time, which with the bus enabled
 publishes this host's spend level (see "Bus").
 
 **Who can read the key.** A key turn's Claude session holds the key in
@@ -991,7 +1060,7 @@ bus is not tested against a real broker. Run these once with your own key:
 |---|---|---|---|
 | A1, which credential is billed | With a subscription login present in `~/.claude`: `ccc run <agent> --profile <key> "say hi"`, then `ccc budget` | The trailer names the key as `profile`; `ccc budget` shows one more turn and a non-zero spend; the Platform console shows usage on the key; no profile's window moves in `ccc which` at the next usage reading | No config line corrects this. Remove the key's `[claude.api_keys.<key>]` table and stop: the subscription is being billed |
 | A2, the refusal message (the spend-limit refusal only) | In the Platform console set the key's or workspace's spend limit below its current usage; `ccc run <agent> --profile <key> "say hi"`; `ccc budget` | The turn is refused, in one of two ways. Exit 4, and `ccc budget` shows the key exhausted with the Platform's message: a configured pattern matches the spend-limit refusal. Or exit 1 with the Platform's message on stderr: none does yet | On exit 1: add a glob matching that message to the key's `exhausted_patterns`, beside what is there and not in place of it, and run again; it should now be exit 4. A turn that succeeds confirms nothing: the limit has not taken effect. Afterwards raise the limit back to the value you keep and `ccc budget clear <key>` |
-| A3, the estimate against the bill | After a few dozen key turns: `ccc budget`, beside the console's month-to-date figure for the key | The two agree within a few percent | `ccc budget set <key> --spent <console figure>`, and raise the key's `reserve_usd` to cover the drift seen |
+| A3, the estimate against the bill | After a few dozen key turns: `ccc budget`, beside the console's month-to-date figure for the key | The two agree within a few percent | `ccc budget set <key> --remaining <console figure> --at <when you read it>` (or `--spent` with the console's month-to-date spend), and raise the key's `reserve_usd` to cover the drift seen |
 | The bus on your broker | With `[bus] enabled`: `mosquitto_sub -v -t '<prefix>/agents/#'` in one terminal, `ccc run …` in another; then `kill -9` a running `ccc` | The session record appears and is republished about every 30 seconds; the `ended` event; the retained record withdrawn; after the kill, a new subscriber no longer receives the record within 90 seconds; no refusal note on stderr | A refusal note: the broker user lacks write on `<prefix>/agents/<publisher>/#` (the ACL lines in "Bus"). A record that never expires: the broker does not honour MQTT 5 message expiry |
 
 Set a spend limit on the key or its workspace in the Platform console, and
@@ -1019,7 +1088,10 @@ lock beside it:
 ```json
 { "v": 1, "month": "2026-11", "usd": 137.42, "turns": 212, "unmeasured_turns": 3,
   "adjust_usd": 0.0, "exhausted": null, "cleared_at": null,
-  "updated_at": "2026-11-10T14:03:11Z" }
+  "updated_at": "2026-11-10T14:03:11Z",
+  "charges": [ { "at": "2026-11-10T14:03:11Z", "usd": 0.42 } ],
+  "corrections": [ { "entered_at": "2026-11-09T21:41:07Z", "at": "2026-11-09T21:30:00Z",
+                     "spent_usd": 120.0, "remaining_usd": 300.0, "adjust_usd": -1.3 } ] }
 ```
 
 `month` is the current calendar month in the key's `reset_tz`; a ledger from
@@ -1028,7 +1100,9 @@ refill, and nothing is scheduled. `usd` sums, over this host's key turns
 this month, the cost Claude Code states on each result for the calls that
 process made since its previous result (`model_usage_since_last_result`);
 `adjust_usd` is the manual correction below; this host's figure is
-`usd + adjust_usd`. A resumed turn (`ccc resume`, a usage-limit hand-off) is
+`usd + adjust_usd`. `charges` holds each measured turn's cost with the time
+it was charged, and `corrections` each `ccc budget set`; both empty at the
+refill. A ledger written by an older `ccc` reads as having none. A resumed turn (`ccc resume`, a usage-limit hand-off) is
 charged only what that process spent, not the session's earlier cost that
 Claude Code's running `total_cost_usd` carries over.
 
@@ -1052,14 +1126,58 @@ bus, until it is cleared.
 
 ```
 ccc budget [--json]               # every key: month, spent (all hosts and this host), budget,
-                                  # reserve, turns, unmeasured, in budget, exhausted flag;
-                                  # then every profile's exhausted flags
+                                  # reserve, turns, unmeasured, in budget, exhausted flag,
+                                  # pace line, latest correction; then every profile's exhausted flags
 ccc budget set NAME --spent USD   # reconcile: make the all-hosts total equal USD
+ccc budget set NAME --remaining USD [--at TIME]   # the console showed USD left at TIME
 ccc budget clear NAME             # clear a key's or a profile's exhausted flags, for every reader
 ```
 
+Each key's entry ends with its pace line and, when this host logged one this
+month, its latest correction:
+
+```
+  pace: $164.71 now; line reaches $555.00 at 2026-12-31T00:00:00Z (month ends 2027-01-01T00:00:00Z); $3.37 over
+  corrected: at 2026-12-09T21:30:00Z the Platform showed $386.92 remaining ($168.08 spent); entered 2026-12-09T21:41:07Z on this host
+```
+
+The pace line ends `$<x> under` while the spend is below it and `$<x> over`
+at or above it. `--json` adds `pace_usd`, `pace_end`, `month_end`,
+`broker_unreadable` and `corrections`, this host's corrections this month in
+the order they were entered.
+
 `set` writes `adjust_usd` on this host so that the total over every host
 equals the figure the Platform console shows; the correction may be negative.
+Exactly one of `--spent` and `--remaining` is given. `--remaining USD` is the
+figure the console shows left of the monthly budget, and the spent figure is
+`budget_usd` less it, so it means what the console says only when
+`budget_usd` is the Platform's monthly figure; a value above `budget_usd` is
+refused, and a negative one (overage) is accepted. `--at TIME`, an RFC 3339
+date-time with an offset, says when the console showed the figure; it
+defaults to now, and a time in the future or before the start of the key's
+current month is refused. The reading is the baseline as of `--at`: the total
+is set to it plus this host's charges after `--at`, and the line reads
+`<name>: <month> spent set to $<now> as of now ($<reading> at <time> plus
+$<after> charged here since) (correction $<adjust>)`. A later `set` replaces
+an earlier one's effect whole, so the newest reading is always the baseline.
+
+Two things keep such a correction from being exact. Other hosts' spend
+between `--at` and the command is not known here and is not counted: for
+each host whose record of the key shows turns this month and changed after
+`--at`, `set` prints `note:
+<publisher>/<host> has charged <name> since <time> (its record changed at
+<time>); its spend after <time> is not known here and is not counted`. That
+gap grows with the delay in logging the reading, so log a reading soon after
+taking it, and if it was logged late, take a fresh reading and log it
+promptly. And a key turn on any host that was running at `--at` is billed by
+the Platform as it goes, so its part before `--at` is in the reading, and it
+is counted again whole when it ends; the correction overstates spend by up
+to the cost of the turns in flight at `--at`, with no note, until the next
+correction. When exactness matters, read the console while no key turn is
+running. In the month after upgrading from a `ccc` that kept no `charges`,
+turns charged before the first timed one are counted as before `--at`, with
+a note saying so.
+
 With the bus enabled and the broker unreadable it refuses with exit 1 rather
 than reconcile against a partial total. `clear` is for a false match or a
 top-up: it sets this host's `cleared_at`, which outranks every older flag on
@@ -1106,7 +1224,8 @@ counted at all), anything that spends the key without going
 through `ccc` (see "Who can read the key"), another tool that spends the key
 and publishes nothing, and the gap between Claude Code's estimate and the
 bill. `reserve_usd`, the exhausted flag and `ccc budget set` are the three
-corrections. A pattern that never matches leaves the key's turns failing with
+corrections; for drift, `ccc budget set <key> --remaining <console figure>
+--at <when you read it>` re-bases the estimate on the console's reading. A pattern that never matches leaves the key's turns failing with
 exit 1 until the estimate reaches the budget; the message is in the end
 record, and the fix is one more glob in `exhausted_patterns`.
 

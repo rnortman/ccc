@@ -440,6 +440,14 @@ pub struct ApiKeyConfig {
     /// Per-model weights, first match wins; read into [`Config::tuning`].
     #[serde(default)]
     by_model: Vec<KeyModelPriorityToml>,
+    /// Globs over the models this key takes ahead of quota while under its
+    /// pace line; read into [`Config::tuning`].
+    #[serde(default)]
+    ahead_models: Vec<String>,
+    /// Hours before the month ends that the pace line reaches the spendable
+    /// budget; read into [`Config::tuning`].
+    #[serde(default)]
+    pace_end_earlier_h: f64,
 }
 
 /// One `[[claude.api_keys.<name>.by_model]]` entry.
@@ -475,6 +483,8 @@ impl ApiKeyConfig {
             exhausted_patterns: default_exhausted_patterns(),
             weight: None,
             by_model: Vec::new(),
+            ahead_models: Vec::new(),
+            pace_end_earlier_h: 0.0,
         }
     }
 
@@ -571,11 +581,16 @@ impl ClaudeConfig {
                     five_hour_knee_pct: ps.five_hour_knee_pct,
                     priority,
                     by_model: Some(rules),
+                    ..AccountLayer::default()
                 },
             );
         }
         for (name, key) in &self.api_keys {
             let table = format!("[claude.api_keys.{name}]");
+            tuning::check_ahead_models(&key.ahead_models)
+                .map_err(|e| anyhow::anyhow!("{table} {e}"))?;
+            tuning::check_pace_end_earlier_h(key.pace_end_earlier_h)
+                .map_err(|e| anyhow::anyhow!("{table} {e}"))?;
             let mut rules = Vec::new();
             for (i, r) in key.by_model.iter().enumerate() {
                 let table = format!("[[claude.api_keys.{name}.by_model]] entry {}", i + 1);
@@ -596,6 +611,8 @@ impl ClaudeConfig {
                         weekly_reset: None,
                     },
                     by_model: Some(rules),
+                    ahead_models: Some(key.ahead_models.clone()),
+                    pace_end_earlier_h: Some(key.pace_end_earlier_h),
                     ..AccountLayer::default()
                 },
             );
@@ -791,6 +808,11 @@ impl SelectionConfig {
                 "[claude.selection] stage_order must not name interactive-reserve: that stage always comes last"
             );
         }
+        if self.stage_order.contains(&Stage::ApiKeyPaced) {
+            anyhow::bail!(
+                "[claude.selection] stage_order must not name api-key-paced: that stage always comes first"
+            );
+        }
         let all = [Stage::Quota, Stage::ApiKey, Stage::FableReserve];
         if self.stage_order.len() != all.len() || !all.iter().all(|s| self.stage_order.contains(s))
         {
@@ -801,7 +823,7 @@ impl SelectionConfig {
         }
         if self.stage_order[0] != Stage::Quota {
             anyhow::bail!(
-                "[claude.selection] stage_order must start with quota: a key is not spent while a profile has quota outside the Fable reserve (got {})",
+                "[claude.selection] stage_order must start with quota: the api-key stage spends a key only when no profile has quota outside the Fable reserve (ahead_models puts a key ahead of quota) (got {})",
                 Stage::list(&self.stage_order)
             );
         }
@@ -831,6 +853,9 @@ impl SelectionConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
+    /// An API key under its pace line whose `ahead_models` match the model.
+    /// Always the first stage; never named in `stage_order`.
+    ApiKeyPaced,
     /// A profile that scores above zero with the Fable reserve in force.
     Quota,
     /// An API key that may be spent.
@@ -846,6 +871,7 @@ pub enum Stage {
 impl Stage {
     pub fn as_str(self) -> &'static str {
         match self {
+            Stage::ApiKeyPaced => "api-key-paced",
             Stage::Quota => "quota",
             Stage::ApiKey => "api-key",
             Stage::FableReserve => "fable-reserve",
@@ -1659,6 +1685,67 @@ mod tests {
         assert_eq!(key.reserve_usd, 20.0);
         assert_eq!(key.reset_tz, "America/New_York");
         assert_eq!(key.exhausted_patterns, vec!["*spend limit*".to_string()]);
+    }
+
+    #[test]
+    fn api_key_pacing_knobs_are_read_into_tuning() {
+        let c = site_cfg(KEY).unwrap();
+        assert!(c.tuning.ahead_models("team").is_empty());
+        assert_eq!(c.tuning.pace_end_earlier_h("team"), 0.0);
+
+        let c = site_cfg(&format!(
+            "{KEY}ahead_models = [\"*fable*\", \"*opus*\"]\npace_end_earlier_h = 24.0\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            c.tuning.ahead_models("team"),
+            ["*fable*".to_string(), "*opus*".to_string()]
+        );
+        assert_eq!(c.tuning.pace_end_earlier_h("team"), 24.0);
+
+        for good in ["0.0", "671.9"] {
+            let c = site_cfg(&format!("{KEY}pace_end_earlier_h = {good}\n")).unwrap();
+            assert_eq!(
+                c.tuning.pace_end_earlier_h("team"),
+                good.parse::<f64>().unwrap()
+            );
+        }
+        for (bad, shown) in [
+            ("-1.0", "-1"),
+            ("672.0", "672"),
+            ("nan", "NaN"),
+            ("inf", "inf"),
+        ] {
+            let err = site_cfg(&format!("{KEY}pace_end_earlier_h = {bad}\n"))
+                .unwrap_err()
+                .root_cause()
+                .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "[claude.api_keys.team] pace_end_earlier_h must be a finite number, at least 0 and below 672 (got {shown})"
+                )
+            );
+        }
+
+        let err = site_cfg(&format!("{KEY}ahead_models = [\"*fable*\", \"\"]\n"))
+            .unwrap_err()
+            .root_cause()
+            .to_string();
+        assert_eq!(
+            err,
+            "[claude.api_keys.team] ahead_models entry 2 is empty; each entry must be a model glob"
+        );
+        assert!(site_cfg(&format!("{KEY}ahead_models = []\n")).is_ok());
+
+        let profile = "[claude]\nprofiles = [\"p\"]\n\n[claude.selection.profile.p]\n";
+        for field in ["ahead_models = [\"*\"]", "pace_end_earlier_h = 1.0"] {
+            let err = format!(
+                "{:#}",
+                site_cfg(&format!("{profile}{field}\n")).unwrap_err()
+            );
+            assert!(err.contains("unknown field"), "{field} gave {err}");
+        }
     }
 
     #[test]
@@ -2722,6 +2809,29 @@ box_ro = [\"{entry}\"]
         let err = format!("{:#}", site_cfg(text).unwrap_err());
         assert!(err.contains("stage_order = "), "{err}");
         assert!(err.contains("unknown variant `reserve`"), "{err}");
+    }
+
+    #[test]
+    fn stage_order_refuses_the_paced_stage_and_words_the_quota_rule() {
+        for order in [
+            r#"["api-key-paced", "quota", "api-key", "fable-reserve"]"#,
+            r#"["quota", "api-key", "fable-reserve", "api-key-paced"]"#,
+        ] {
+            let text = format!("[claude.selection]\nstage_order = {order}\n");
+            let err = site_cfg(&text).unwrap_err().root_cause().to_string();
+            assert_eq!(
+                err,
+                "[claude.selection] stage_order must not name api-key-paced: that stage always comes first",
+                "{order}"
+            );
+        }
+        let text =
+            "[claude.selection]\nstage_order = [\"api-key\", \"quota\", \"fable-reserve\"]\n";
+        assert_eq!(
+            site_cfg(text).unwrap_err().root_cause().to_string(),
+            "[claude.selection] stage_order must start with quota: the api-key stage spends a key only when no profile has quota outside the Fable reserve (ahead_models puts a key ahead of quota) (got [api-key, quota, fable-reserve])"
+        );
+        assert_eq!(Stage::ApiKeyPaced.as_str(), "api-key-paced");
     }
 
     #[test]

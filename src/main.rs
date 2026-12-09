@@ -199,11 +199,25 @@ struct BudgetArgs {
 
 #[derive(Debug, Subcommand)]
 enum BudgetAction {
-    /// Correct the month's spend: make the total for NAME equal USD.
+    /// Correct the month's spend from a figure the Platform showed: the total
+    /// for NAME as of --at (default now), plus this host's charges since.
+    #[command(group(
+        clap::ArgGroup::new("figure")
+            .required(true)
+            .args(["spent", "remaining"])
+    ))]
     Set {
         name: String,
+        /// The month's spend the Platform showed.
         #[arg(long, value_name = "USD", allow_negative_numbers = true)]
-        spent: f64,
+        spent: Option<f64>,
+        /// What the Platform showed left of the key's budget_usd.
+        #[arg(long, value_name = "USD", allow_negative_numbers = true)]
+        remaining: Option<f64>,
+        /// When the Platform showed the figure, as an RFC 3339 date-time with
+        /// an offset; default now.
+        #[arg(long, value_name = "TIME", value_parser = parse_at)]
+        at: Option<Timestamp>,
     },
     /// Clear NAME's exhausted flags: an API key's, or every bucket of a
     /// profile's.
@@ -306,6 +320,12 @@ struct HookArgs {
 
 fn parse_harness(s: &str) -> Result<Harness, String> {
     Harness::parse(s).map_err(|e| e.to_string())
+}
+
+fn parse_at(s: &str) -> Result<Timestamp, String> {
+    s.parse::<Timestamp>().map_err(|e| {
+        format!("must be a date and time with an offset, such as 2026-12-09T21:30:00Z ({e})")
+    })
 }
 
 fn parse_model(s: &str) -> Result<String, String> {
@@ -456,7 +476,22 @@ fn budget(args: BudgetArgs) -> Result<i32> {
     let cfg = Config::load()?;
     let cmd = match args.action {
         None => budget::BudgetCommand::Show { json: args.json },
-        Some(BudgetAction::Set { name, spent }) => budget::BudgetCommand::Set { name, spent },
+        Some(BudgetAction::Set {
+            name,
+            spent,
+            remaining,
+            at,
+        }) => {
+            let figure = match (spent, remaining) {
+                (Some(spent), _) => budget::Figure::Spent(spent),
+                (None, Some(left)) => budget::Figure::Remaining(left),
+                (None, None) => anyhow::bail!("ccc budget set needs --spent or --remaining"),
+            };
+            budget::BudgetCommand::Set {
+                name,
+                reading: budget::Reading { figure, at },
+            }
+        }
         Some(BudgetAction::Clear { name }) => budget::BudgetCommand::Clear { name },
     };
     let open_bus = || bus::open(&cfg, &ProcessEnv, bus_client_id());
@@ -821,19 +856,17 @@ fn which_output(
 fn key_line(k: &select::KeyRow) -> String {
     let budget = match &k.view {
         Some(v) => format!(
-            "month {} spent ${:.2} of ${:.2} reserve ${:.2} exhausted {}{}",
+            "month {} spent ${:.2} of ${:.2} reserve ${:.2} pace ${:.2} (line ends {:.0}) exhausted {}{}",
             v.month,
             v.spent_usd,
             v.budget_usd,
             v.reserve_usd,
+            v.pace_usd,
+            v.pace_end,
             v.exhausted
                 .as_ref()
                 .map_or("-".to_string(), |e| format!("since {}", e.at)),
-            if v.remote {
-                String::new()
-            } else {
-                format!(" ({})", budget::THIS_HOST_ONLY)
-            },
+            v.this_host_suffix(),
         ),
         None => "no budget view".to_string(),
     };
@@ -841,10 +874,15 @@ fn key_line(k: &select::KeyRow) -> String {
         None => "yes".to_string(),
         Some(why) => format!("no ({why})"),
     };
+    let ahead = match &k.ahead_why_not {
+        _ if !k.ahead_set => "-".to_string(),
+        None => "yes".to_string(),
+        Some(why) => format!("no ({why})"),
+    };
     let weight = tuning::weight_note(k.weight, k.weight_rule)
         .map_or(String::new(), |note| format!(" {note}"));
     format!(
-        "api-key {}{weight}: {budget}; models match: {}; would be used: {used}",
+        "api-key {}{weight}: {budget}; models match: {}; ahead: {ahead}; would be used: {used}",
         k.name,
         if k.models_match { "yes" } else { "no" },
     )
@@ -889,7 +927,14 @@ fn key_json(k: &select::KeyRow) -> serde_json::Value {
         "reserve_usd": k.view.as_ref().map(|v| v.reserve_usd),
         "exhausted": k.view.as_ref().and_then(|v| v.exhausted.clone()),
         "remote": k.view.as_ref().map(|v| v.remote),
+        "broker_unreadable": k.view.as_ref().map(|v| v.broker_unreadable),
+        "pace_usd": k.view.as_ref().map(|v| v.pace_usd),
+        "pace_end": k.view.as_ref().map(|v| v.pace_end.to_string()),
+        "month_end": k.view.as_ref().map(|v| v.month_end.to_string()),
         "models_match": k.models_match,
+        "ahead_models_match": k.ahead_match,
+        "ahead": k.ahead_why_not.is_none(),
+        "ahead_reason": k.ahead_why_not,
         "would_be_used": k.used,
         "reason": k.why_not,
         "weight": k.weight,
@@ -1269,16 +1314,44 @@ mod tests {
             Command::Budget(a) => assert!(a.json && a.action.is_none()),
             other => panic!("parsed as {other:?}"),
         }
-        match Cli::try_parse_from(["ccc", "budget", "set", "team", "--spent", "-1.5"])
-            .unwrap()
-            .command
-        {
-            Command::Budget(BudgetArgs {
-                action: Some(BudgetAction::Set { name, spent }),
-                ..
-            }) => assert_eq!((name.as_str(), spent), ("team", -1.5)),
-            other => panic!("parsed as {other:?}"),
-        }
+        let set = |args: &[&str]| {
+            let argv = ["ccc", "budget", "set", "team"].iter().chain(args);
+            match Cli::try_parse_from(argv).map(|c| c.command) {
+                Ok(Command::Budget(BudgetArgs {
+                    action:
+                        Some(BudgetAction::Set {
+                            name,
+                            spent,
+                            remaining,
+                            at,
+                        }),
+                    ..
+                })) => Ok((name, spent, remaining, at)),
+                Ok(other) => panic!("parsed as {other:?}"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        assert_eq!(
+            set(&["--spent", "-1.5"]).unwrap(),
+            ("team".into(), Some(-1.5), None, None)
+        );
+        let at: Timestamp = "2026-12-09T21:30:00Z".parse().unwrap();
+        assert_eq!(
+            set(&["--spent", "168.08", "--at", "2026-12-09T21:30:00Z"]).unwrap(),
+            ("team".into(), Some(168.08), None, Some(at))
+        );
+        assert_eq!(
+            set(&["--remaining", "-3", "--at", "2026-12-09T16:30:00-05:00"]).unwrap(),
+            ("team".into(), None, Some(-3.0), Some(at))
+        );
+        assert_eq!(
+            set(&["--remaining", "386.92"]).unwrap(),
+            ("team".into(), None, Some(386.92), None)
+        );
+        assert!(set(&["--spent", "1", "--remaining", "2"]).is_err());
+        assert!(set(&["--at", "2026-12-09T21:30:00Z"]).is_err());
+        let err = set(&["--spent", "1", "--at", "2026-12-09T21:30:00"]).unwrap_err();
+        assert!(err.contains("with an offset"), "{err}");
         match Cli::try_parse_from(["ccc", "budget", "clear", "team"])
             .unwrap()
             .command
@@ -2836,6 +2909,7 @@ mod tests {
             degraded: None,
             warnings: vec!["profile personal has no credential".into()],
             keys: select::KeyDecision::ProfileWon,
+            paced: select::PacedDecision::NotApplicable,
             key_notes: Vec::new(),
             stage: Some(crate::config::Stage::FableReserve),
             holds: None,
@@ -2853,6 +2927,11 @@ mod tests {
                     unmeasured_turns: 0,
                     exhausted: None,
                     remote: false,
+                    broker_unreadable: false,
+                    month_end: "2026-12-01T00:00:00Z".parse().unwrap(),
+                    pace_end: "2026-12-01T00:00:00Z".parse().unwrap(),
+                    pace_usd: 400.0,
+                    corrections: Vec::new(),
                     ledger_error: None,
                     ignored: Vec::new(),
                 }),
@@ -2861,6 +2940,9 @@ mod tests {
                 why_not: Some("a profile can take the work".into()),
                 weight: 1.0,
                 weight_rule: None,
+                ahead_set: false,
+                ahead_match: false,
+                ahead_why_not: Some("ahead_models do not match".into()),
             },
             select::KeyRow {
                 name: "other".into(),
@@ -2870,6 +2952,9 @@ mod tests {
                 why_not: Some("models do not match".into()),
                 weight: 0.5,
                 weight_rule: Some(0),
+                ahead_set: true,
+                ahead_match: true,
+                ahead_why_not: Some("models do not match".into()),
             },
             select::KeyRow {
                 name: "zulu".into(),
@@ -2879,6 +2964,9 @@ mod tests {
                 why_not: Some("a profile can take the work".into()),
                 weight: 2.0,
                 weight_rule: None,
+                ahead_set: true,
+                ahead_match: true,
+                ahead_why_not: Some("no budget view".into()),
             },
         ];
 
@@ -2926,12 +3014,13 @@ mod tests {
         assert_eq!(
             &lines[lines.len() - 3..],
             &[
-                "api-key team: month 2026-11 spent $137.42 of $420.00 reserve $20.00 exhausted - \
-                 (spend: this host only); models match: yes; would be used: no (a profile can take the work)",
+                "api-key team: month 2026-11 spent $137.42 of $420.00 reserve $20.00 pace $400.00 \
+                 (line ends 2026-12-01T00:00:00Z) exhausted - (spend: this host only); models match: yes; \
+                 ahead: -; would be used: no (a profile can take the work)",
                 "api-key other weight 0.5 (by_model rule 1): no budget view; models match: no; \
-                 would be used: no (models do not match)",
+                 ahead: no (models do not match); would be used: no (models do not match)",
                 "api-key zulu weight 2: no budget view; models match: yes; \
-                 would be used: no (a profile can take the work)",
+                 ahead: no (no budget view); would be used: no (a profile can take the work)",
             ]
         );
 
@@ -2977,6 +3066,19 @@ mod tests {
         assert_eq!(v["api_keys"][0]["remote"], false);
         assert_eq!(v["api_keys"][0]["would_be_used"], false);
         assert_eq!(v["api_keys"][0]["reason"], "a profile can take the work");
+        assert_eq!(v["api_keys"][0]["pace_usd"], 400.0);
+        assert_eq!(v["api_keys"][0]["pace_end"], "2026-12-01T00:00:00Z");
+        assert_eq!(v["api_keys"][0]["month_end"], "2026-12-01T00:00:00Z");
+        assert_eq!(v["api_keys"][0]["broker_unreadable"], false);
+        assert_eq!(v["api_keys"][0]["ahead_models_match"], false);
+        assert_eq!(v["api_keys"][0]["ahead"], false);
+        assert_eq!(
+            v["api_keys"][0]["ahead_reason"],
+            "ahead_models do not match"
+        );
+        assert_eq!(v["api_keys"][2]["ahead_models_match"], true);
+        assert_eq!(v["api_keys"][2]["ahead_reason"], "no budget view");
+        assert!(v["api_keys"][1]["pace_usd"].is_null());
         assert!(v["api_keys"][1]["month"].is_null());
         assert_eq!(v["api_keys"][1]["models_match"], false);
         assert_eq!(v["api_keys"][0]["weight"], 1.0);
@@ -2987,5 +3089,65 @@ mod tests {
         assert_eq!(v["candidates"][0]["resets_g"], "2026-11-14T08:00:00Z");
         assert_eq!(v["candidates"][0]["resets_f"], "2026-11-14T08:00:00Z");
         assert!(v["candidates"][2]["resets_f"].is_null());
+
+        // The `api-key-paced` stage took `team`.
+        let paced = Choice {
+            stage: Some(crate::config::Stage::ApiKeyPaced),
+            keys: select::KeyDecision::Paced,
+            paced: select::PacedDecision::Looked {
+                took: Some("team".into()),
+                passed: Vec::new(),
+            },
+            ..choice.clone()
+        };
+        let mut row = keys[0].clone();
+        row.used = true;
+        row.why_not = None;
+        row.ahead_set = true;
+        row.ahead_match = true;
+        row.ahead_why_not = None;
+        if let Some(v) = &mut row.view {
+            v.spent_usd = 168.08;
+            v.pace_usd = 164.71;
+            v.remote = true;
+            v.pace_end = "2026-12-31T00:00:00Z".parse().unwrap();
+        }
+        let rows = [row];
+        let text = which_output(
+            &resolved(),
+            Some(&paced),
+            &rows,
+            "explorer.md",
+            &test_sources(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            text.lines().last(),
+            Some(
+                "api-key team: month 2026-11 spent $168.08 of $420.00 reserve $20.00 pace $164.71 \
+                 (line ends 2026-12-31T00:00:00Z) exhausted -; models match: yes; ahead: yes; \
+                 would be used: yes"
+            ),
+            "{text}"
+        );
+        let v: serde_json::Value = serde_json::from_str(
+            &which_output(
+                &resolved(),
+                Some(&paced),
+                &rows,
+                "explorer.md",
+                &test_sources(),
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["stage"], "api-key-paced");
+        assert_eq!(v["api_keys"][0]["ahead"], true);
+        assert!(v["api_keys"][0]["ahead_reason"].is_null());
+        assert_eq!(v["api_keys"][0]["ahead_models_match"], true);
+        assert_eq!(v["api_keys"][0]["pace_usd"], 164.71);
+        assert_eq!(v["api_keys"][0]["pace_end"], "2026-12-31T00:00:00Z");
     }
 }

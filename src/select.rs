@@ -318,7 +318,7 @@ impl Choice {
         let reserve = match self.stage? {
             Stage::FableReserve => "the Fable reserve",
             Stage::InteractiveReserve => "the interactive reserve",
-            Stage::Quota | Stage::ApiKey => return None,
+            Stage::ApiKeyPaced | Stage::Quota | Stage::ApiKey => return None,
         };
         Some(format!(
             "no profile has general quota beyond {reserve}; {} spends into it",
@@ -360,10 +360,26 @@ pub struct Keys {
 pub enum KeyDecision {
     /// No key is configured, or keys are not eligible for this turn.
     Ineligible,
+    /// The `api-key-paced` stage took a key; the `api-key` stage was not
+    /// reached.
+    Paced,
     /// A profile won before the `api-key` stage was reached.
     ProfileWon,
     /// Usage data is unavailable, so preference order picks a profile.
     UsageUnknown,
+    /// The keys were looked at: the one taken, or why each was passed over.
+    Looked {
+        took: Option<String>,
+        passed: Vec<(String, String)>,
+    },
+}
+
+/// What the `api-key-paced` stage made of the API keys.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PacedDecision {
+    /// Keys are not eligible for this turn, or no key's `ahead_models` match
+    /// the model.
+    NotApplicable,
     /// The keys were looked at: the one taken, or why each was passed over.
     Looked {
         took: Option<String>,
@@ -381,6 +397,8 @@ pub struct Choice {
     /// Profiles dropped before scoring, and why.
     pub warnings: Vec<String>,
     pub keys: KeyDecision,
+    /// What the `api-key-paced` stage made of the keys.
+    pub paced: PacedDecision,
     /// What the key rule has to say about this choice, one line each.
     pub key_notes: Vec<String>,
     /// The stage that supplied the account; `None` for the last resort and
@@ -393,7 +411,8 @@ pub struct Choice {
 
 /// Pick the account for a Claude run: drop profiles with no local credential,
 /// score the rest against the retained usage and their exhausted flags, and
-/// walk the stages: the best profile scoring above zero with the Fable reserve
+/// walk the stages: an API key under its pace line whose `ahead_models` match
+/// the model, then the best profile scoring above zero with the Fable reserve
 /// and the interactive reserve in force, then the `api-key` and
 /// `fable-reserve` stages in `[claude.selection] stage_order` (the latter
 /// keeping the interactive reserve), then `interactive-reserve`, which
@@ -500,6 +519,46 @@ pub fn choose(
         fable: sel.reserve_general_for_fable,
         interactive: true,
     });
+
+    // `api-key-paced`, always first: it reads no usage data and needs no
+    // candidate profile.
+    let mut paced = PacedDecision::NotApplicable;
+    let applicable = claude
+        .api_keys
+        .keys()
+        .any(|name| any_match(tuning.ahead_models(name), model));
+    if !keys_ineligible && applicable {
+        let views = || read.get_or_init(accounts).keys.clone();
+        let (took, passed) = pick_paced_key(claude, tuning, env, model, exclude, &views);
+        paced = PacedDecision::Looked {
+            took: took.as_ref().map(|(name, _)| name.clone()),
+            passed,
+        };
+        if let Some((name, view)) = took {
+            let note = format!(
+                "API key {name} takes {model} ahead of quota: ${:.2} of ${:.2} pace line (${:.2} budget, line ends {}){}",
+                view.spent_usd,
+                view.pace_usd,
+                view.budget_usd,
+                view.pace_end,
+                view.this_host_suffix(),
+            );
+            let account =
+                Account::for_key(claude, &name, env).expect("a taken key is a configured key");
+            return Ok(Choice {
+                account,
+                scored,
+                degraded: None,
+                warnings,
+                keys: KeyDecision::Paced,
+                paced,
+                key_notes: vec![note],
+                stage: Some(Stage::ApiKeyPaced),
+                holds: reported_holds(),
+            });
+        }
+    }
+
     let mut won = positive_best(&scored).map(|p| (p, Stage::Quota));
     let mut decision = None;
     let mut key_notes = Vec::new();
@@ -511,11 +570,13 @@ pub fn choose(
         }
         match stage {
             Stage::Quota => unreachable!("quota is taken before the walk"),
+            Stage::ApiKeyPaced => {
+                unreachable!("config validation keeps api-key-paced out of stage_order")
+            }
             Stage::InteractiveReserve => {
                 unreachable!("config validation keeps interactive-reserve out of stage_order")
             }
             Stage::ApiKey => {
-                // TODO(api-key-priority-over-quota): keys never outrank a profile with quota; see TODO.md.
                 let d = if keys_ineligible {
                     KeyDecision::Ineligible
                 } else if degraded.is_some() && scored.iter().any(|s| !is_flagged(s)) {
@@ -542,11 +603,7 @@ pub fn choose(
                             cannot.join("; "),
                             view.spent_usd,
                             view.budget_usd,
-                            if view.remote {
-                                String::new()
-                            } else {
-                                format!(" ({})", crate::budget::THIS_HOST_ONLY)
-                            },
+                            view.this_host_suffix(),
                         ));
                     } else {
                         key_notes.extend(
@@ -572,6 +629,7 @@ pub fn choose(
                         degraded: None,
                         warnings,
                         keys: d,
+                        paced,
                         key_notes,
                         stage: Some(Stage::ApiKey),
                         holds: reported_holds(),
@@ -669,6 +727,7 @@ pub fn choose(
         degraded,
         warnings,
         keys: decision,
+        paced,
         key_notes,
         stage,
         holds: reported_holds(),
@@ -698,8 +757,10 @@ type Passed = Vec<(String, String)>;
 
 /// The first key that is not excluded, has a key file, matches `model` and
 /// is in budget, trying keys by descending weight for `model` and then in name
-/// order; and why every other key was passed over. `budget` is called once,
-/// and not at all when no key passes the gates that need no budget.
+/// order; and why every other key was passed over. A key whose
+/// `ahead_models` are set and do not match `model` must also be under its
+/// pace line. `budget` is called once, and not at all when no key passes the
+/// gates that need no budget.
 fn pick_key(
     claude: &ClaudeConfig,
     tuning: &Tuning,
@@ -708,32 +769,97 @@ fn pick_key(
     exclude: &[String],
     budget: &dyn Fn() -> BTreeMap<String, BudgetView>,
 ) -> (Option<(String, BudgetView)>, Passed) {
+    let (open, passed) = open_keys(claude, tuning, env, model, exclude, |_| None);
+    take_first(open, passed, budget, |name, view| {
+        if !view.in_budget() {
+            return Err(budget_reason(view));
+        }
+        let ahead = tuning.ahead_models(name);
+        if !ahead.is_empty() && !any_match(ahead, model) && !view.under_line() {
+            return Err(format!(
+                "{}; the line is kept for ahead_models",
+                view.over_line_reason()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The `api-key-paced` stage's pick: the first key that passes
+/// [`pick_key`]'s gates, has `ahead_models` matching `model` and is
+/// [on pace](BudgetView::on_pace), in [`pick_key`]'s order; and why every
+/// other key was passed over. `budget` is called as [`pick_key`] calls it.
+fn pick_paced_key(
+    claude: &ClaudeConfig,
+    tuning: &Tuning,
+    env: &dyn EnvSource,
+    model: &str,
+    exclude: &[String],
+    budget: &dyn Fn() -> BTreeMap<String, BudgetView>,
+) -> (Option<(String, BudgetView)>, Passed) {
+    let (open, passed) = open_keys(claude, tuning, env, model, exclude, |name| {
+        (!any_match(tuning.ahead_models(name), model))
+            .then(|| "ahead_models do not match".to_string())
+    });
+    take_first(open, passed, budget, |_, view| {
+        if !view.in_budget() {
+            Err(budget_reason(view))
+        } else if !view.on_pace() {
+            Err(view.pace_reason())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// The keys that pass [`key_gate`] and then `gate`, by descending weight for
+/// `model` and then by name; and why every other key was passed over.
+fn open_keys(
+    claude: &ClaudeConfig,
+    tuning: &Tuning,
+    env: &dyn EnvSource,
+    model: &str,
+    exclude: &[String],
+    gate: impl Fn(&str) -> Option<String>,
+) -> (Vec<String>, Passed) {
     let mut passed = Vec::new();
     let mut open = Vec::new();
     for (name, key) in &claude.api_keys {
-        if let Some(why) = key_gate(claude, env, model, exclude, name, key) {
-            passed.push((name.clone(), why));
-        } else {
-            open.push(name.clone());
+        let why = key_gate(claude, env, model, exclude, name, key).or_else(|| gate(name));
+        match why {
+            Some(why) => passed.push((name.clone(), why)),
+            None => open.push(name.clone()),
         }
-    }
-    if open.is_empty() {
-        return (None, passed);
     }
     // A stable sort keeps name order among equal weights.
     open.sort_by(|a, b| {
         let weight = |name: &str| tuning.priority(name, model).weight;
         weight(b).total_cmp(&weight(a))
     });
+    (open, passed)
+}
+
+/// The first of `open` whose view `accept` takes, and `passed` with why each
+/// other key was passed over: a key after the one taken is listed only when
+/// it has no view. `budget` is called once, and not at all when `open` is empty.
+fn take_first(
+    open: Vec<String>,
+    mut passed: Passed,
+    budget: &dyn Fn() -> BTreeMap<String, BudgetView>,
+    accept: impl Fn(&str, &BudgetView) -> std::result::Result<(), String>,
+) -> (Option<(String, BudgetView)>, Passed) {
+    if open.is_empty() {
+        return (None, passed);
+    }
     let views = budget();
     let mut took = None;
     for name in open {
         match views.get(&name) {
-            Some(view) if took.is_none() && view.in_budget() => {
-                took = Some((name, view.clone()));
-            }
             Some(_) if took.is_some() => {}
-            Some(view) => passed.push((name, budget_reason(view))),
+            Some(view) => match accept(&name, view) {
+                Ok(()) => took = Some((name, view.clone())),
+                Err(why) => passed.push((name, why)),
+            },
             None => passed.push((name, "no budget view".to_string())),
         }
     }
@@ -793,6 +919,12 @@ pub struct KeyRow {
     pub weight: f64,
     /// The 0-based `by_model` rule `weight` came from, if any.
     pub weight_rule: Option<usize>,
+    /// Whether the key names any `ahead_models`.
+    pub ahead_set: bool,
+    /// Whether the key's `ahead_models` match the model.
+    pub ahead_match: bool,
+    /// Why the `api-key-paced` stage did not take the key; `None` when it did.
+    pub ahead_why_not: Option<String>,
 }
 
 /// Every configured key, in name order, against `choice`.
@@ -810,6 +942,7 @@ pub fn key_rows(
             let used = choice.account.profile == *name && choice.account.key_file().is_some();
             let why_not = (!used).then(|| match &choice.keys {
                 KeyDecision::Ineligible => "keys are not eligible for this turn".to_string(),
+                KeyDecision::Paced => format!("key {} was taken first", choice.account.profile),
                 KeyDecision::ProfileWon => "a profile can take the work".to_string(),
                 KeyDecision::UsageUnknown => "usage data is unavailable".to_string(),
                 KeyDecision::Looked { took, passed } => passed
@@ -821,6 +954,33 @@ pub fn key_rows(
                         None => "not tried".to_string(),
                     }),
             });
+            let ahead = tuning.ahead_models(name);
+            let ahead_match = any_match(ahead, model);
+            let ahead_why_not = match &choice.paced {
+                PacedDecision::Looked {
+                    took: Some(took), ..
+                } if took == name => None,
+                PacedDecision::Looked { took, passed } => Some(
+                    passed
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, why)| why.clone())
+                        .unwrap_or_else(|| match took {
+                            Some(took) => format!("key {took} was taken first"),
+                            // Unreachable while the paced stage records in
+                            // `passed` a reason for every key it does not take.
+                            None => {
+                                debug_assert!(false, "paced stage gave no reason for key {name}");
+                                "no reason recorded".to_string()
+                            }
+                        }),
+                ),
+                // Not applicable with a matching key: keys were not eligible.
+                PacedDecision::NotApplicable if ahead_match => {
+                    Some("keys are not eligible for this turn".to_string())
+                }
+                PacedDecision::NotApplicable => Some("ahead_models do not match".to_string()),
+            };
             let priority = tuning.priority(name, model);
             KeyRow {
                 name: name.clone(),
@@ -830,6 +990,9 @@ pub fn key_rows(
                 why_not,
                 weight: priority.weight,
                 weight_rule: priority.weight_rule,
+                ahead_set: !ahead.is_empty(),
+                ahead_match,
+                ahead_why_not,
             }
         })
         .collect()
@@ -2823,6 +2986,11 @@ mod tests {
             unmeasured_turns: 0,
             exhausted: None,
             remote: true,
+            broker_unreadable: false,
+            month_end: "2026-10-01T00:00:00Z".parse().unwrap(),
+            pace_end: "2026-10-01T00:00:00Z".parse().unwrap(),
+            pace_usd: 400.0,
+            corrections: Vec::new(),
             ledger_error: None,
             ignored: Vec::new(),
         }
@@ -4341,5 +4509,456 @@ mod tests {
         assert_eq!(choice.stage, None);
         assert_eq!(choice.holds.as_deref(), Some(&[][..]));
         assert!(!choice.scored.iter().any(without_interactive));
+    }
+
+    /// `name`'s layer setting only `ahead_models`.
+    fn ahead(name: &str, models: &[&str]) -> Tuning {
+        tuned(
+            name,
+            AccountLayer {
+                ahead_models: Some(names(models)),
+                ..AccountLayer::default()
+            },
+        )
+    }
+
+    /// A view at `spent` against a pace line at `pace`.
+    fn paced_view(spent: f64, pace: f64) -> BudgetView {
+        BudgetView {
+            pace_usd: pace,
+            ..budget_view(spent)
+        }
+    }
+
+    fn views_of(list: &[(&str, BudgetView)]) -> BTreeMap<String, BudgetView> {
+        list.iter()
+            .map(|(n, v)| (n.to_string(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn an_under_line_ahead_key_is_taken_ahead_of_a_profile_with_quota() {
+        let dir = crate::testutil::TempDir::new("select-paced-ahead");
+        let mut cfg = keyed(&dir, &["a", "b"]);
+        add_key(&dir, &mut cfg, "zulu", &["*"]);
+        let t = ahead("team", &["*fable*"]);
+        let usage = reported(vec![spent("a"), fresh("b")]);
+        let under = views_of(&[
+            ("team", paced_view(10.0, 100.0)),
+            ("zulu", paced_view(0.0, 100.0)),
+        ]);
+
+        let (choice, calls) = pick_tuned(&cfg, &t, FABLE, &usage, &[], under.clone(), true);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(calls, 1);
+        assert_eq!(choice.stage, Some(Stage::ApiKeyPaced));
+        assert_eq!(choice.keys, KeyDecision::Paced);
+        assert_eq!(
+            choice.key_notes,
+            vec![format!(
+                "API key team takes {FABLE} ahead of quota: $10.00 of $100.00 pace line \
+                 ($420.00 budget, line ends 2026-10-01T00:00:00Z)"
+            )]
+        );
+        // The quota pass's table is kept.
+        assert_eq!(choice.scored.len(), 2);
+        assert!(choice.stage_note().is_none());
+        assert_eq!(
+            choice.paced,
+            PacedDecision::Looked {
+                took: Some("team".into()),
+                passed: vec![("zulu".into(), "ahead_models do not match".into())],
+            }
+        );
+        let rows = key_rows(&cfg, &t, FABLE, &choice, &under);
+        assert!(rows[0].used);
+        assert_eq!(rows[1].why_not.as_deref(), Some("key team was taken first"));
+        assert!(rows[0].ahead_set && rows[0].ahead_match);
+        assert_eq!(rows[0].ahead_why_not, None);
+        assert!(!rows[1].ahead_set && !rows[1].ahead_match);
+        assert_eq!(
+            rows[1].ahead_why_not.as_deref(),
+            Some("ahead_models do not match")
+        );
+
+        // A model outside ahead_models: the profile with quota.
+        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &usage, &[], under.clone(), true);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "b");
+        assert_eq!(choice.stage, Some(Stage::Quota));
+        assert_eq!(choice.keys, KeyDecision::ProfileWon);
+        assert_eq!(choice.paced, PacedDecision::NotApplicable);
+        let rows = key_rows(&cfg, &t, OPUS, &choice, &under);
+        assert!(rows[0].ahead_set && !rows[0].ahead_match);
+        assert_eq!(
+            rows[0].ahead_why_not.as_deref(),
+            Some("ahead_models do not match")
+        );
+
+        // At the line, the profile with quota; the key row says why.
+        let at_line = views_of(&[
+            ("team", paced_view(100.0, 100.0)),
+            ("zulu", paced_view(0.0, 100.0)),
+        ]);
+        let (choice, _) = pick_tuned(&cfg, &t, FABLE, &usage, &[], at_line.clone(), true);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "b");
+        assert_eq!(choice.stage, Some(Stage::Quota));
+        assert!(choice.key_notes.is_empty());
+        let rows = key_rows(&cfg, &t, FABLE, &choice, &at_line);
+        assert_eq!(
+            rows[0].ahead_why_not.as_deref(),
+            Some("over its pace line: $100.00 of $100.00")
+        );
+        assert_eq!(
+            rows[0].why_not.as_deref(),
+            Some("a profile can take the work")
+        );
+
+        // No ahead_models anywhere: the profile, as without the stage.
+        let (choice, _) = pick_tuned(&cfg, &tun(), FABLE, &usage, &[], under.clone(), true);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "b");
+        assert_eq!(choice.paced, PacedDecision::NotApplicable);
+
+        // A launch never considers keys.
+        let (choice, _) = pick_tuned(&cfg, &t, FABLE, &usage, &[], under.clone(), false);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "b");
+        assert_eq!(choice.keys, KeyDecision::Ineligible);
+        assert_eq!(choice.paced, PacedDecision::NotApplicable);
+        let rows = key_rows(&cfg, &t, FABLE, &choice, &under);
+        assert_eq!(
+            rows[0].ahead_why_not.as_deref(),
+            Some("keys are not eligible for this turn")
+        );
+        assert_eq!(
+            rows[1].ahead_why_not.as_deref(),
+            Some("ahead_models do not match")
+        );
+    }
+
+    #[test]
+    fn a_key_after_the_paced_take_is_reported_as_taken_first() {
+        let dir = crate::testutil::TempDir::new("select-paced-rows");
+        let mut cfg = keyed(&dir, &["a"]);
+        add_key(&dir, &mut cfg, "zulu", &["*"]);
+        let layer = || AccountLayer {
+            ahead_models: Some(names(&["*fable*"])),
+            ..AccountLayer::default()
+        };
+        let t = Tuning::default().overlay(&TuningLayer {
+            accounts: BTreeMap::from([
+                ("team".to_string(), layer()),
+                ("zulu".to_string(), layer()),
+            ]),
+            ..TuningLayer::default()
+        });
+        let usage = reported(vec![fresh("a")]);
+        let under = views_of(&[
+            ("team", paced_view(10.0, 100.0)),
+            ("zulu", paced_view(0.0, 100.0)),
+        ]);
+        let (choice, _) = pick_tuned(&cfg, &t, FABLE, &usage, &[], under.clone(), true);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        let rows = key_rows(&cfg, &t, FABLE, &choice, &under);
+        assert_eq!(rows[0].ahead_why_not, None);
+        assert_eq!(
+            rows[1].ahead_why_not.as_deref(),
+            Some("key team was taken first")
+        );
+    }
+
+    #[test]
+    fn the_paced_stage_needs_the_other_hosts_but_not_usage_data_or_profiles() {
+        let dir = crate::testutil::TempDir::new("select-paced-broker");
+        let cfg = keyed(&dir, &["a", "b"]);
+        let t = ahead("team", &["*fable*"]);
+        let unread = BudgetView {
+            remote: false,
+            broker_unreadable: true,
+            ..paced_view(10.0, 100.0)
+        };
+
+        // Broker unreadable: passed over here, a profile with quota takes it.
+        let usage = reported(vec![spent("a"), fresh("b")]);
+        let (choice, _) = pick_tuned(
+            &cfg,
+            &t,
+            FABLE,
+            &usage,
+            &[],
+            views_of(&[("team", unread.clone())]),
+            true,
+        );
+        assert_eq!(choice.unwrap().account.profile, "b");
+        let (took, passed) = pick_paced_key(&cfg, &t, &empty_env(), FABLE, &[], &|| {
+            views_of(&[("team", unread.clone())])
+        });
+        assert!(took.is_none());
+        assert_eq!(
+            passed,
+            vec![(
+                "team".to_string(),
+                "spend on other hosts unknown (the broker could not be read)".to_string()
+            )]
+        );
+        // ... and the api-key stage still takes it when no profile can.
+        let dry = reported(vec![spent("a"), spent("b")]);
+        let (choice, _) = pick_tuned(
+            &cfg,
+            &t,
+            FABLE,
+            &dry,
+            &[],
+            views_of(&[("team", unread)]),
+            true,
+        );
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+
+        // Bus off: this host's figure is the whole picture.
+        let off = BudgetView {
+            remote: false,
+            ..paced_view(10.0, 100.0)
+        };
+        let (choice, _) = pick_tuned(
+            &cfg,
+            &t,
+            FABLE,
+            &usage,
+            &[],
+            views_of(&[("team", off.clone())]),
+            true,
+        );
+        let choice = choice.unwrap();
+        assert_eq!(choice.stage, Some(Stage::ApiKeyPaced));
+        assert!(
+            choice.key_notes[0].ends_with(" (spend: this host only)"),
+            "{choice:?}"
+        );
+
+        // Usage data unavailable, or the daemon offline: still the key.
+        let offline = UsageSource::Report(UsageReport {
+            daemon_status: Some("offline".into()),
+            ..report(vec![spent("a"), fresh("b")])
+        });
+        for usage in [UsageSource::Unavailable("refused".into()), offline] {
+            let (choice, _) = pick_tuned(
+                &cfg,
+                &t,
+                FABLE,
+                &usage,
+                &[],
+                views_of(&[("team", off.clone())]),
+                true,
+            );
+            let choice = choice.unwrap();
+            took_key(&choice, "team");
+            assert_eq!(choice.stage, Some(Stage::ApiKeyPaced));
+        }
+
+        // A continuation off a limited profile.
+        let (choice, _) = pick_tuned(
+            &cfg,
+            &t,
+            FABLE,
+            &usage,
+            &["b"],
+            views_of(&[("team", off.clone())]),
+            true,
+        );
+        assert_eq!(choice.unwrap().stage, Some(Stage::ApiKeyPaced));
+
+        // No credentialed profile at all: the key, and nothing bails.
+        let mut bare = claude_config(dir.path(), &["nocred"]);
+        add_key(&dir, &mut bare, "team", &["*"]);
+        let (choice, calls) = pick_tuned(
+            &bare,
+            &t,
+            FABLE,
+            &usage,
+            &[],
+            views_of(&[("team", off)]),
+            true,
+        );
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKeyPaced));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn the_api_key_stage_keeps_the_line_for_ahead_models() {
+        let dir = crate::testutil::TempDir::new("select-paced-overflow");
+        let cfg = keyed(&dir, &["a"]);
+        let t = ahead("team", &["*fable*"]);
+        let dry = reported(vec![spent("a")]);
+        let over = views_of(&[("team", paced_view(150.0, 100.0))]);
+
+        // Over the line, an ahead_models model is still taken as overflow.
+        let (choice, _) = pick_tuned(&cfg, &t, FABLE, &dry, &[], over.clone(), true);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+
+        // Any other model is passed over.
+        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], over.clone(), true);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "a");
+        assert_eq!(
+            choice.keys,
+            KeyDecision::Looked {
+                took: None,
+                passed: vec![(
+                    "team".to_string(),
+                    "over its pace line: $150.00 of $100.00; the line is kept for ahead_models"
+                        .to_string()
+                )],
+            }
+        );
+
+        // Under the line it is taken.
+        let under = views_of(&[("team", paced_view(50.0, 100.0))]);
+        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], under, true);
+        took_key(&choice.unwrap(), "team");
+
+        let unread = BudgetView {
+            remote: false,
+            broker_unreadable: true,
+            ..paced_view(50.0, 100.0)
+        };
+        let (choice, _) = pick_tuned(
+            &cfg,
+            &t,
+            OPUS,
+            &dry,
+            &[],
+            views_of(&[("team", unread)]),
+            true,
+        );
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+
+        // A key with no ahead_models is not paced.
+        let (choice, _) = pick_tuned(&cfg, &tun(), OPUS, &dry, &[], over, true);
+        took_key(&choice.unwrap(), "team");
+    }
+
+    #[test]
+    fn a_dry_spell_spends_up_to_the_line_and_the_rising_line_reopens_the_paced_stage() {
+        let dir = crate::testutil::TempDir::new("select-paced-month");
+        let cfg = keyed(&dir, &["a", "b"]);
+        let t = ahead("team", &["*fable*"]);
+        let key = &cfg.api_keys["team"];
+        let line_at = |when: &str| {
+            crate::budget::pace_line(key, 0.0, when.parse().unwrap())
+                .unwrap()
+                .pace_usd
+        };
+        let mid = line_at("2026-09-16T00:00:00Z");
+        let at = |spent: f64, pace: f64| views_of(&[("team", paced_view(spent, pace))]);
+        let dry = reported(vec![spent("a"), spent("b")]);
+
+        // A dry spell: an Opus turn takes the key just under the line ...
+        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], at(mid - 0.01, mid), true);
+        took_key(&choice.unwrap(), "team");
+        // ... and at the line the next one is refused it.
+        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], at(mid, mid), true);
+        assert_eq!(choice.unwrap().account.profile, "a");
+
+        // A day later the line has risen past the spend: with quota back, a
+        // Fable turn goes ahead of it.
+        let later = line_at("2026-09-17T00:00:00Z");
+        assert!(later > mid);
+        let quota = reported(vec![spent("a"), fresh("b")]);
+        let (choice, _) = pick_tuned(&cfg, &t, FABLE, &quota, &[], at(mid, later), true);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKeyPaced));
+    }
+
+    #[test]
+    fn ahead_keys_are_tried_by_weight_then_name_and_passed_over_for_their_reasons() {
+        let dir = crate::testutil::TempDir::new("select-paced-order");
+        let mut cfg = keyed(&dir, &["a"]);
+        for k in ["alpha", "beta", "gone", "out", "zulu", "opus-only"] {
+            add_key(&dir, &mut cfg, k, &["*"]);
+        }
+        cfg.api_keys.get_mut("opus-only").unwrap().models = names(&["*opus*"]);
+        std::fs::remove_file(dir.path().join("gone.key")).unwrap();
+        let fable = Some(names(&["*fable*"]));
+        let layer = |weight: Option<f64>| AccountLayer {
+            ahead_models: fable.clone(),
+            priority: priority(weight, None),
+            ..AccountLayer::default()
+        };
+        let t = Tuning::default().overlay(&TuningLayer {
+            accounts: BTreeMap::from([
+                ("alpha".to_string(), layer(None)),
+                ("beta".to_string(), layer(None)),
+                ("gone".to_string(), layer(None)),
+                ("out".to_string(), layer(None)),
+                ("zulu".to_string(), layer(Some(2.0))),
+                ("opus-only".to_string(), layer(None)),
+            ]),
+            ..TuningLayer::default()
+        });
+        let mut views = all_at(&cfg, 10.0);
+        for v in views.values_mut() {
+            v.pace_usd = 100.0;
+        }
+        views.get_mut("out").unwrap().exhausted = Some(claude_usage_mqtt_core::Exhausted::new(
+            "2026-09-18T11:00:00Z".parse().unwrap(),
+            None,
+            None,
+        ));
+        let pick = |views: BTreeMap<String, BudgetView>, exclude: &[&str]| {
+            let calls = std::cell::Cell::new(0);
+            let out = pick_paced_key(&cfg, &t, &empty_env(), FABLE, &names(exclude), &|| {
+                calls.set(calls.get() + 1);
+                views.clone()
+            });
+            assert_eq!(calls.get(), 1);
+            out
+        };
+
+        let (took, passed) = pick(views.clone(), &["beta"]);
+        assert_eq!(took.unwrap().0, "zulu");
+        let gone = format!("no key file at {}", dir.path().join("gone.key").display());
+        assert_eq!(
+            passed,
+            vec![
+                ("beta".to_string(), "set aside".to_string()),
+                ("gone".to_string(), gone.clone()),
+                ("opus-only".to_string(), "models do not match".to_string()),
+                ("team".to_string(), "ahead_models do not match".to_string()),
+            ]
+        );
+
+        // zulu over its line: then by name, with alpha taken.
+        views.get_mut("zulu").unwrap().spent_usd = 100.0;
+        let (took, passed) = pick(views.clone(), &["beta"]);
+        assert_eq!(took.unwrap().0, "alpha");
+        assert!(passed.contains(&(
+            "zulu".to_string(),
+            "over its pace line: $100.00 of $100.00".to_string()
+        )));
+        // A key after the one taken is not tried.
+        assert!(!passed.iter().any(|(n, _)| n == "out"));
+
+        // alpha missing its view, out exhausted: nothing is taken.
+        views.remove("alpha");
+        let (took, passed) = pick(views, &["beta"]);
+        assert!(took.is_none());
+        assert!(passed.contains(&("alpha".to_string(), "no budget view".to_string())));
+        assert!(passed.contains(&(
+            "out".to_string(),
+            "exhausted since 2026-09-18T11:00:00Z".to_string()
+        )));
     }
 }

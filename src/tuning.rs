@@ -10,8 +10,9 @@
 //! the resulting `Tuning`. Config loading runs that sequence with the site
 //! config's layer onto [`Tuning::default`].
 //!
-//! Profiles and API keys share one account namespace. A key's layer sets only
-//! weights: a key has no 5-hour window and no weekly bucket.
+//! Profiles and API keys share one account namespace. A key's layer sets
+//! weights, `ahead_models` and `pace_end_earlier_h`: a key has no 5-hour
+//! window and no weekly bucket.
 // TODO(account-knobs-from-mqtt): the knobs come from the site config only; a
 // broker-supplied layer would be checked, overlaid onto the config's `Tuning`
 // and ramp-checked in the same sequence.
@@ -24,6 +25,9 @@ use crate::glob::any_match;
 
 /// A weekly bucket's length, in hours.
 pub const WEEK_HOURS: i64 = 168;
+
+/// The shortest calendar month (a 28-day February), in hours.
+pub const SHORTEST_MONTH_HOURS: i64 = 672;
 
 /// Below this much of the 5-hour window remaining, a profile is unusable.
 pub const FIVE_HOUR_FLOOR_PCT: f64 = 1.0;
@@ -119,6 +123,12 @@ pub struct AccountLayer {
     /// First match wins. `None`: this source says nothing about rules;
     /// `Some(vec![])`: no rules.
     pub by_model: Option<Vec<ModelRule>>,
+    /// An API key's: globs over the models it takes ahead of quota while
+    /// under its pace line. `Some(vec![])`: none.
+    pub ahead_models: Option<Vec<String>>,
+    /// An API key's: hours before its month ends that its pace line reaches
+    /// the spendable budget.
+    pub pace_end_earlier_h: Option<f64>,
 }
 
 /// One source's knobs, every field optional.
@@ -212,6 +222,12 @@ impl Tuning {
             if over.by_model.is_some() {
                 acc.by_model.clone_from(&over.by_model);
             }
+            if over.ahead_models.is_some() {
+                acc.ahead_models.clone_from(&over.ahead_models);
+            }
+            if over.pace_end_earlier_h.is_some() {
+                acc.pace_end_earlier_h = over.pace_end_earlier_h;
+            }
         }
         out
     }
@@ -265,6 +281,23 @@ impl Tuning {
         out
     }
 
+    /// The globs over models `account` takes ahead of quota; empty when unset.
+    pub fn ahead_models(&self, account: &str) -> &[String] {
+        self.accounts
+            .get(account)
+            .and_then(|a| a.ahead_models.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// Hours before its month ends that `account`'s pace line reaches the
+    /// spendable budget; 0 when unset.
+    pub fn pace_end_earlier_h(&self, account: &str) -> f64 {
+        self.accounts
+            .get(account)
+            .and_then(|a| a.pace_end_earlier_h)
+            .unwrap_or(0.0)
+    }
+
     /// Checks the global ramp, then the resolved ramp of every account that
     /// sets a floor or a knee, in name order; the first that fails.
     pub fn check_ramps(&self) -> Result<(), RampFault> {
@@ -305,9 +338,32 @@ pub fn check_weight(v: f64) -> Result<(), String> {
 
 /// Refuses a weekly-reset offset, in hours, outside `[0, WEEK_HOURS)`.
 pub fn check_earlier_h(v: f64) -> Result<(), String> {
-    if !v.is_finite() || v < 0.0 || v >= WEEK_HOURS as f64 {
+    check_hours_below("weekly_reset_earlier_h", v, WEEK_HOURS)
+}
+
+/// Refuses a pace-line offset, in hours, outside `[0, SHORTEST_MONTH_HOURS)`,
+/// so the line's end always falls inside the month.
+pub fn check_pace_end_earlier_h(v: f64) -> Result<(), String> {
+    check_hours_below("pace_end_earlier_h", v, SHORTEST_MONTH_HOURS)
+}
+
+/// Refuses `knob`'s value `v`, in hours, outside `[0, limit)`.
+fn check_hours_below(knob: &str, v: f64, limit: i64) -> Result<(), String> {
+    if !v.is_finite() || v < 0.0 || v >= limit as f64 {
         return Err(format!(
-            "weekly_reset_earlier_h must be a finite number, at least 0 and below {WEEK_HOURS} (got {v})"
+            "{knob} must be a finite number, at least 0 and below {limit} (got {v})"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses an empty entry in `ahead_models`: it matches no real model and
+/// would leave the knob silently off. An empty list is accepted and means off.
+pub fn check_ahead_models(models: &[String]) -> Result<(), String> {
+    if let Some(i) = models.iter().position(String::is_empty) {
+        return Err(format!(
+            "ahead_models entry {} is empty; each entry must be a model glob",
+            i + 1
         ));
     }
     Ok(())
@@ -586,6 +642,7 @@ mod tests {
                             weekly_reset: Some(WeeklyReset::EarlierBy(hours(10))),
                         },
                         by_model: Some(vec![rule(&["*opus*"], weight(3.0))]),
+                        ..AccountLayer::default()
                     },
                 ),
                 (
@@ -659,6 +716,7 @@ mod tests {
                     weekly_reset: Some(at),
                 },
                 by_model: Some(vec![]),
+                ..AccountLayer::default()
             }
         );
         // A set weight and floor replace ones already there.
@@ -679,6 +737,46 @@ mod tests {
             ..TuningLayer::default()
         });
         assert_eq!(kept, base);
+    }
+
+    #[test]
+    fn overlay_carries_the_key_pacing_knobs() {
+        let t = Tuning::default();
+        assert!(t.ahead_models("unknown").is_empty());
+        assert_eq!(t.pace_end_earlier_h("unknown"), 0.0);
+
+        let base = with_account(
+            "k",
+            AccountLayer {
+                ahead_models: Some(vec!["*fable*".to_string()]),
+                pace_end_earlier_h: Some(24.0),
+                ..AccountLayer::default()
+            },
+        );
+        assert_eq!(base.ahead_models("k"), ["*fable*".to_string()]);
+        assert_eq!(base.pace_end_earlier_h("k"), 24.0);
+
+        // A layer silent on them keeps them.
+        let kept = base.overlay(&TuningLayer {
+            accounts: BTreeMap::from([("k".to_string(), AccountLayer::default())]),
+            ..TuningLayer::default()
+        });
+        assert_eq!(kept, base);
+
+        // A layer that sets them replaces them, an empty list included.
+        let over = base.overlay(&TuningLayer {
+            accounts: BTreeMap::from([(
+                "k".to_string(),
+                AccountLayer {
+                    ahead_models: Some(vec![]),
+                    pace_end_earlier_h: Some(0.5),
+                    ..AccountLayer::default()
+                },
+            )]),
+            ..TuningLayer::default()
+        });
+        assert!(over.ahead_models("k").is_empty());
+        assert_eq!(over.pace_end_earlier_h("k"), 0.5);
     }
 
     #[test]
@@ -757,6 +855,24 @@ mod tests {
         }
         assert_eq!(check_earlier_h(0.0), Ok(()));
         assert_eq!(check_earlier_h(167.5), Ok(()));
+
+        for bad in [-1.0, 672.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                check_pace_end_earlier_h(bad).unwrap_err(),
+                format!(
+                    "pace_end_earlier_h must be a finite number, at least 0 and below 672 (got {bad})"
+                )
+            );
+        }
+        assert_eq!(check_pace_end_earlier_h(0.0), Ok(()));
+        assert_eq!(check_pace_end_earlier_h(671.9), Ok(()));
+
+        assert_eq!(check_ahead_models(&[]), Ok(()));
+        assert_eq!(check_ahead_models(&["*fable*".to_string()]), Ok(()));
+        assert_eq!(
+            check_ahead_models(&["*fable*".to_string(), String::new()]).unwrap_err(),
+            "ahead_models entry 2 is empty; each entry must be a model glob"
+        );
 
         assert_eq!(
             check_rule_models(&[]).unwrap_err(),
