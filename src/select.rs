@@ -755,9 +755,12 @@ type Passed = Vec<(String, String)>;
 
 /// The first key that is not excluded, has a key file, matches `model` and
 /// is in budget, trying keys by descending weight for `model` and then in name
-/// order; and why every other key was passed over. A key whose
-/// `ahead_models` are set and do not match `model` must also be under its
-/// pace line. `budget` is called once, and not at all when no key passes the
+/// order; and why every other key was passed over. The pace line does not
+/// apply here, whatever the key's `ahead_models`: work that no profile can
+/// take is the signal to spend the key, so an in-budget key is taken for any
+/// model its `models` match. To keep a key off some work, narrow its
+/// `models`; to keep it off all work, remove its `[claude.api_keys.<name>]`
+/// table. `budget` is called once, and not at all when no key passes the
 /// gates that need no budget.
 fn pick_key(
     claude: &ClaudeConfig,
@@ -768,18 +771,12 @@ fn pick_key(
     budget: &dyn Fn() -> BTreeMap<String, BudgetView>,
 ) -> (Option<(String, BudgetView)>, Passed) {
     let (open, passed) = open_keys(claude, tuning, env, model, exclude, |_| None);
-    take_first(open, passed, budget, |name, view| {
-        if !view.in_budget() {
-            return Err(budget_reason(view));
+    take_first(open, passed, budget, |view| {
+        if view.in_budget() {
+            Ok(())
+        } else {
+            Err(budget_reason(view))
         }
-        let ahead = tuning.ahead_models(name);
-        if !ahead.is_empty() && !any_match(ahead, model) && !view.under_line() {
-            return Err(format!(
-                "{}; the line is kept for ahead_models",
-                view.over_line_reason()
-            ));
-        }
-        Ok(())
     })
 }
 
@@ -799,7 +796,7 @@ fn pick_paced_key(
         (!any_match(tuning.ahead_models(name), model))
             .then(|| "ahead_models do not match".to_string())
     });
-    take_first(open, passed, budget, |_, view| {
+    take_first(open, passed, budget, |view| {
         if !view.in_budget() {
             Err(budget_reason(view))
         } else if !view.on_pace() {
@@ -844,7 +841,7 @@ fn take_first(
     open: Vec<String>,
     mut passed: Passed,
     budget: &dyn Fn() -> BTreeMap<String, BudgetView>,
-    accept: impl Fn(&str, &BudgetView) -> std::result::Result<(), String>,
+    accept: impl Fn(&BudgetView) -> std::result::Result<(), String>,
 ) -> (Option<(String, BudgetView)>, Passed) {
     if open.is_empty() {
         return (None, passed);
@@ -854,7 +851,7 @@ fn take_first(
     for name in open {
         match views.get(&name) {
             Some(_) if took.is_some() => {}
-            Some(view) => match accept(&name, view) {
+            Some(view) => match accept(view) {
                 Ok(()) => took = Some((name, view.clone())),
                 Err(why) => passed.push((name, why)),
             },
@@ -4790,39 +4787,44 @@ mod tests {
     }
 
     #[test]
-    fn the_api_key_stage_keeps_the_line_for_ahead_models() {
+    fn the_api_key_stage_spends_an_in_budget_key_on_any_model_above_its_line() {
         let dir = crate::testutil::TempDir::new("select-paced-overflow");
         let cfg = keyed(&dir, &["a"]);
         let t = ahead("team", &["*fable*"]);
         let dry = reported(vec![spent("a")]);
         let over = views_of(&[("team", paced_view(150.0, 100.0))]);
 
-        // Over the line, an ahead_models model is still taken as overflow.
         let (choice, _) = pick_tuned(&cfg, &t, FABLE, &dry, &[], over.clone(), true);
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
 
-        // Any other model is passed over.
         let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], over.clone(), true);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+
+        // The budget is the only limit.
+        let broke = paced_view(400.0, 100.0);
+        assert!(!broke.in_budget());
+        let (choice, _) = pick_tuned(
+            &cfg,
+            &t,
+            OPUS,
+            &dry,
+            &[],
+            views_of(&[("team", broke.clone())]),
+            true,
+        );
         let choice = choice.unwrap();
         assert_eq!(choice.account.profile, "a");
         assert_eq!(
             choice.keys,
             KeyDecision::Looked {
                 took: None,
-                passed: vec![(
-                    "team".to_string(),
-                    "over its pace line: $150.00 of $100.00; the line is kept for ahead_models"
-                        .to_string()
-                )],
+                passed: vec![("team".to_string(), budget_reason(&broke))],
             }
         );
-
-        // Under the line it is taken.
-        let under = views_of(&[("team", paced_view(50.0, 100.0))]);
-        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], under, true);
-        took_key(&choice.unwrap(), "team");
 
         let unread = BudgetView {
             remote: false,
@@ -4842,13 +4844,13 @@ mod tests {
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
 
-        // A key with no ahead_models is not paced.
+        // A key with no ahead_models is not paced either.
         let (choice, _) = pick_tuned(&cfg, &tun(), OPUS, &dry, &[], over, true);
         took_key(&choice.unwrap(), "team");
     }
 
     #[test]
-    fn a_dry_spell_spends_up_to_the_line_and_the_rising_line_reopens_the_paced_stage() {
+    fn a_dry_spell_spends_past_the_line_and_the_paced_stage_waits_for_it() {
         let dir = crate::testutil::TempDir::new("select-paced-month");
         let cfg = keyed(&dir, &["a", "b"]);
         let t = ahead("team", &["*fable*"]);
@@ -4859,21 +4861,40 @@ mod tests {
                 .pace_usd
         };
         let mid = line_at("2026-09-16T00:00:00Z");
+        let later = line_at("2026-09-17T00:00:00Z");
+        assert!(later > mid);
         let at = |spent: f64, pace: f64| views_of(&[("team", paced_view(spent, pace))]);
         let dry = reported(vec![spent("a"), spent("b")]);
 
-        // A dry spell: an Opus turn takes the key just under the line ...
-        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], at(mid - 0.01, mid), true);
-        took_key(&choice.unwrap(), "team");
-        // ... and at the line the next one is refused it.
+        // A dry spell: an Opus turn takes the key at the line ...
         let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], at(mid, mid), true);
-        assert_eq!(choice.unwrap().account.profile, "a");
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
+        // ... and past where the line will be a day later.
+        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], at(later + 1.0, mid), true);
+        let choice = choice.unwrap();
+        took_key(&choice, "team");
+        assert_eq!(choice.stage, Some(Stage::ApiKey));
 
-        // A day later the line has risen past the spend: with quota back, a
-        // Fable turn goes ahead of it.
-        let later = line_at("2026-09-17T00:00:00Z");
-        assert!(later > mid);
         let quota = reported(vec![spent("a"), fresh("b")]);
+        let (choice, _) = pick_tuned(&cfg, &t, FABLE, &quota, &[], at(later + 1.0, later), true);
+        let choice = choice.unwrap();
+        assert_eq!(choice.account.profile, "b");
+        assert_eq!(choice.stage, Some(Stage::Quota));
+        assert_eq!(
+            choice.paced,
+            PacedDecision::Looked {
+                took: None,
+                passed: vec![(
+                    "team".to_string(),
+                    paced_view(later + 1.0, later).pace_reason()
+                )],
+            }
+        );
+
+        // Once the line has risen past the spend, the Fable turn goes ahead
+        // of quota.
         let (choice, _) = pick_tuned(&cfg, &t, FABLE, &quota, &[], at(mid, later), true);
         let choice = choice.unwrap();
         took_key(&choice, "team");

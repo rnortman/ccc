@@ -920,18 +920,20 @@ continuation after a usage limit and every `ccc resume` turn go through it
 too, so a session moves to the key while it is under its line and back to a
 profile when it is over. Selection for `ccc launch` never runs it.
 
-As a last resort a key with `ahead_models` is paced for other models only: in
-the `api-key` stage it takes an `ahead_models` model whenever it is in
-budget, above the line or not, so a long dry spell can spend the key before
-the month's end; it takes any other model only while under its line, and is
-otherwise passed over with `over its pace line: $<spent> of $<pace>; the line
-is kept for ahead_models`. Spend above the line keeps the paced stage from
-taking the key until the line catches up.
+As a last resort the pace line does not apply. In the `api-key` stage a key
+is taken whenever it is in budget, for any model its `models` match, with or
+without `ahead_models` and above its line or not: running work that no
+profile can take means the key should be spent. To keep a key off some work,
+narrow its `models`; to keep it off all work, remove its
+`[claude.api_keys.<name>]` table. A long dry spell can therefore spend the
+key before the month's end. Last-resort spend counts against the same line,
+so spend it carries above the line keeps the paced stage from taking the key
+until the line catches up.
 
 Each selection reads spend at that moment and turns in flight are not
 counted, so several turns selected together while the key is just under its
-line all take it, and spend can end above the line by their cost; the key is
-then passed over until the line catches up. No stage spends past
+line all take it, and spend can end above the line by their cost; the paced
+stage then passes the key over until the line catches up. No stage spends past
 `budget_usd - reserve_usd`, and `reserve_usd` remains the allowance for turns
 in flight.
 
@@ -940,10 +942,9 @@ the turn on that key, with no selection, no budget check and no exhausted
 check; the turn is still charged and can still raise the exhausted flag.
 Without `--profile`, besides the `api-key-paced` stage above, a key is
 considered in the `api-key` stage whenever no profile can take the turn,
-which means no profile scores above zero with the Fable reserve in force; a
-key with `ahead_models` takes a model outside them there only while under its
-pace line. A profile whose general remainder is all held for Fable cannot take
-it (`general quota is held for Fable`); with
+which means no profile scores above zero with the Fable reserve in force. A
+profile whose general remainder is all held for Fable cannot take it
+(`general quota is held for Fable`); with
 `stage_order = ["quota", "fable-reserve", "api-key"]` such a profile spends
 the reserve first, as before, and the key is considered only when no profile
 is usable with a score above zero even without the reserve. A profile whose

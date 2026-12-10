@@ -20,11 +20,12 @@
   before the refill rather than leaving money unused. While the key's spend
   across every host is below the line, every turn on an `ahead_models` model
   goes to the key, even with quota left on every profile. Over the line those
-  turns go to the profiles until the line catches up. As a last resort the
-  key still takes `ahead_models` work whenever it is in budget, but takes
-  other models only while under its line. None of this happens until a key
-  names models in `ahead_models`; with the default empty list selection is
-  unchanged.
+  turns go to the profiles until the line catches up. The last resort is
+  unchanged: when no profile can take a turn, an in-budget key is spent on
+  any model its `models` match, above its line or not. Spend above the line
+  then keeps the key from going ahead of quota until the line catches up.
+  None of this happens until a key names models in `ahead_models`; with the
+  default empty list selection is unchanged.
 
   `ccc which` shows the line and whether the key goes ahead, e.g.
   `api-key team: month 2026-12 spent $168.08 of $555.00 reserve $0.00 pace

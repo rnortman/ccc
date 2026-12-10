@@ -602,17 +602,11 @@ impl BudgetView {
         if self.broker_unreadable {
             "spend on other hosts unknown (the broker could not be read)".to_string()
         } else {
-            self.over_line_reason()
+            format!(
+                "over its pace line: ${:.2} of ${:.2}",
+                self.spent_usd, self.pace_usd
+            )
         }
-    }
-
-    /// The spend and the pace line, as the reason a view over its line is
-    /// passed over.
-    pub fn over_line_reason(&self) -> String {
-        format!(
-            "over its pace line: ${:.2} of ${:.2}",
-            self.spent_usd, self.pace_usd
-        )
     }
 
     /// A parenthesised [`THIS_HOST_ONLY`] suffix when the view read no other
