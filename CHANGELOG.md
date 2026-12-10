@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.0 — 2026-12-09
+
 - **New: an API key can take chosen models ahead of subscription quota, at
   a monthly pace.** Until now an API key was only a last resort, used when no
   subscription account could take a turn. A key can now name models it
