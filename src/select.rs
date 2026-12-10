@@ -580,8 +580,6 @@ pub fn choose(
                 let d = if keys_ineligible {
                     KeyDecision::Ineligible
                 } else if degraded.is_some() && scored.iter().any(|s| !is_flagged(s)) {
-                    // TODO(key-spend-on-flags-without-usage-data): the unflagged-candidate condition
-                    // narrows the owner's no-key rule; see TODO.md.
                     // Nothing is known of the unflagged candidates: one of them is tried.
                     KeyDecision::UsageUnknown
                 } else {
