@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.0 — 2026-12-11
+
 - **Breaking (config): three broker timing keys are removed.**
   `[claude.selection] mqtt_quiesce_ms`, `[claude.selection]
   mqtt_timeout_ms` and `[bus] connect_timeout_ms` no longer exist, and a
