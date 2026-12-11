@@ -709,7 +709,7 @@ fn which_with(
                 ctx.now,
                 &source,
                 &[],
-                select::Turn::OneShot,
+                select::Keys { eligible: true },
                 &accounts,
             )?)
         }
@@ -2465,13 +2465,25 @@ mod tests {
             usage: &dyn Fn() -> usage::UsageSource,
             as_json: bool,
         ) -> String {
+            self.run_read(cfg, now, usage, &no_accounts, as_json)
+        }
+
+        /// [`WhichFixture::run`] with `accounts` as the account read.
+        fn run_read(
+            &self,
+            cfg: &Config,
+            now: Timestamp,
+            usage: &dyn Fn() -> usage::UsageSource,
+            accounts: &dyn Fn() -> budget::Accounts,
+            as_json: bool,
+        ) -> String {
             let ctx = WhichCtx {
                 cfg,
                 sources: &self.sources,
                 env: &self.env,
                 now,
                 usage,
-                accounts: &no_accounts,
+                accounts,
             };
             let mut out = Vec::new();
             which_with(
@@ -2630,8 +2642,13 @@ mod tests {
 
         let only_h = listing(&["h"]);
         let nothing = "interactive reserve: nothing held";
+        // A holder read at 100 % holds the 0.1 points it counts as left.
         let text = run(&only_h, [("a", 40.0, 100), ("h", 100.0, 150)], false);
-        assert!(text.lines().any(|l| l == nothing), "{text}");
+        let line = format!(
+            "interactive reserve: h holds 0.1 % of general (real general reset {})",
+            in_h(150)
+        );
+        assert!(text.lines().any(|l| l == line), "{text}");
 
         let down = || usage::UsageSource::Unavailable("broker unreachable".into());
         let text = fx.run(&only_h, now, &down, false);
@@ -2642,11 +2659,26 @@ mod tests {
             serde_json::from_str(&fx.run(&only_h, now, &down, true)).unwrap();
         assert_eq!(v["interactive_reserve"], serde_json::json!([]));
 
-        // The stage that won, when nothing but the reserve can take the turn.
-        let v = json(&only_h, [("a", 100.0, 100), ("h", 90.0, 150)]);
+        // The stage that won, when nothing but the reserve can take the turn:
+        // `a` is flagged exhausted.
+        let mut flag = claude_usage_mqtt_core::Exhausted::new(now, None, None);
+        flag.until = Some(in_h(24));
+        let a_flagged = || budget::Accounts {
+            keys: Default::default(),
+            flags: [(
+                "a".to_string(),
+                [(crate::limits::GENERAL.to_string(), flag.clone())].into(),
+            )]
+            .into(),
+        };
+        let held_rows = general_report(now, &[("a", 40.0, in_h(100)), ("h", 90.0, in_h(150))]);
+        let held_usage = || held_rows.clone();
+        let v: serde_json::Value =
+            serde_json::from_str(&fx.run_read(&only_h, now, &held_usage, &a_flagged, true))
+                .unwrap();
         assert_eq!(v["stage"], "interactive-reserve");
         assert_eq!(v["profile"], "h");
-        let text = run(&only_h, [("a", 100.0, 100), ("h", 90.0, 150)], false);
+        let text = fx.run_read(&only_h, now, &held_usage, &a_flagged, false);
         assert!(
             text.contains("h         ") && text.contains("scored without the interactive reserve"),
             "{text}"
@@ -2896,13 +2928,13 @@ mod tests {
                     weight: 1.0,
                     gate5: 1.0,
                     score: 0.0,
-                    held: None,
+                    held: Some(select::Hold::Interactive),
                     usable: true,
                     reason: None,
                     out: None,
                     notes: vec![
                         "scored without the Fable reserve".into(),
-                        "weekly score is zero".into(),
+                        "general quota is held for interactive sessions".into(),
                     ],
                 },
             ],
@@ -3005,7 +3037,9 @@ mod tests {
         assert!(row.ends_with("in the 5-hour ramp"), "{row}");
         let row = text.lines().find(|l| l.starts_with("spent")).unwrap();
         assert!(
-            row.ends_with("scored without the Fable reserve; weekly score is zero"),
+            row.ends_with(
+                "scored without the Fable reserve; general quota is held for interactive sessions"
+            ),
             "{row}"
         );
         // The warning is a stderr diagnostic, never part of the table.
@@ -3048,7 +3082,7 @@ mod tests {
         assert_eq!(v["candidates"][0]["five_hour_knee_pct"], 15.0);
         assert_eq!(
             v["candidates"][4]["note"],
-            "scored without the Fable reserve; weekly score is zero"
+            "scored without the Fable reserve; general quota is held for interactive sessions"
         );
         assert_eq!(v["candidates"][0]["score"], 0.03);
         assert_eq!(v["candidates"][1]["usable"], false);

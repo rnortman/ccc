@@ -35,8 +35,9 @@ use crate::usage::{self, UsageSource};
 /// environment, the clock, and the usage data account selection needs.
 ///
 /// The usage read is a closure because it costs a broker round trip: a Codex
-/// run, a run naming its own `--profile`, or a run under the ambient login
-/// never makes one. The account read — key budgets and profile flags — is a
+/// run or a run under the ambient login never makes one, and a run naming its
+/// own `--profile` makes one only when a turn is refused without a reset
+/// time. The account read — key budgets and profile flags — is a
 /// closure for the same reason: only a selection makes it, once each, the
 /// limit continuation included. `bus` and `live` publish
 /// this invocation into the agent tree; both are inert with the bus off.
@@ -46,9 +47,8 @@ pub struct Ctx<'a> {
     pub now: Timestamp,
     pub usage: &'a (dyn Fn() -> UsageSource + Sync),
     pub accounts: &'a (dyn Fn() -> Accounts + Sync),
-    /// True for a turn at the terminal: selection considers no API key there
-    /// and leaves out the global weekly-reset default.
-    at_terminal: bool,
+    /// False at the terminal: selection never considers an API key there.
+    api_keys_eligible: bool,
     pub bus: &'a dyn Bus,
     live: &'a Live,
     pub audit: &'a Recorder,
@@ -56,8 +56,7 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    /// This context for a turn at the terminal, where no API key is selected
-    /// and the global weekly-reset default is not applied.
+    /// This context for a turn at the terminal, where no API key is selected.
     fn at_terminal(&self) -> Ctx<'a> {
         Ctx {
             cfg: self.cfg,
@@ -65,7 +64,7 @@ impl<'a> Ctx<'a> {
             now: self.now,
             usage: self.usage,
             accounts: self.accounts,
-            at_terminal: true,
+            api_keys_eligible: false,
             bus: self.bus,
             live: self.live,
             audit: self.audit,
@@ -73,12 +72,9 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The kind of turn a fresh selection under this context is for.
-    fn turn(&self) -> crate::select::Turn {
-        if self.at_terminal {
-            crate::select::Turn::Terminal
-        } else {
-            crate::select::Turn::OneShot
+    fn keys(&self) -> crate::select::Keys {
+        crate::select::Keys {
+            eligible: self.api_keys_eligible,
         }
     }
 
@@ -178,6 +174,9 @@ struct Completion {
 struct DriveResult {
     result: Result<Outcome, HarnessError>,
     signal: Option<i32>,
+    /// The usage read made settling a refused profile turn, which the limit
+    /// continuation's selection reuses.
+    refusal_usage: Option<UsageSource>,
 }
 
 #[derive(Debug)]
@@ -443,7 +442,11 @@ fn run_with_report(
     let mut record = record_of(&r, &common.cwd, account.as_ref(), ctx.now);
     fill_lineage(ctx, &mut record);
     let driven = drive_with_meta_report(ctx, &r, &common, account.clone(), notes, report, &record)?;
-    let DriveResult { result, signal } = driven;
+    let DriveResult {
+        result,
+        signal,
+        refusal_usage,
+    } = driven;
 
     match result {
         Ok(mut outcome) => {
@@ -498,12 +501,20 @@ fn run_with_report(
                 }
             }
             let no_retry = profile.map(|_| PINNED);
-            let not_continued =
-                match retry_on_limit(ctx, &r, no_retry, account.as_ref(), &err, as_json, out) {
-                    Some(LimitOutcome::Continued(done)) => return done,
-                    Some(LimitOutcome::NotContinued(why)) => Some(why),
-                    None => None,
-                };
+            let not_continued = match retry_on_limit(
+                ctx,
+                &r,
+                no_retry,
+                account.as_ref(),
+                &err,
+                refusal_usage,
+                as_json,
+                out,
+            ) {
+                Some(LimitOutcome::Continued(done)) => return done,
+                Some(LimitOutcome::NotContinued(why)) => Some(why),
+                None => None,
+            };
             let result_text = err.reported().map(|(message, _)| message.to_string());
             let mut warnings = err.warnings().to_vec();
             if let Some(why) = &not_continued {
@@ -587,14 +598,17 @@ const AMBIENT: &str = "the ambient login";
 /// record's warnings — or why it did not run: the caller's `no_retry`
 /// reason, no session id, no other profile winning selection outright (none
 /// credentialed, or only a fallback to configured order), or a continuation
-/// that could not start. The continuation is chosen without the global
-/// weekly-reset default, because it is not continued again.
+/// that could not start. The continuation is chosen on `refusal_usage`, the
+/// reading the refusal's settling made, when there is one, and on a fresh
+/// read otherwise.
+#[allow(clippy::too_many_arguments)]
 fn retry_on_limit(
     ctx: &Ctx,
     r: &Resolved,
     no_retry: Option<&'static str>,
     account: Option<&Account>,
     err: &HarnessError,
+    refusal_usage: Option<UsageSource>,
     as_json: bool,
     out: &mut dyn Write,
 ) -> Option<LimitOutcome> {
@@ -630,9 +644,9 @@ fn retry_on_limit(
         ctx.env,
         &r.model,
         ctx.now,
-        &(ctx.usage)(),
+        &refusal_usage.unwrap_or_else(|| (ctx.usage)()),
         &[limited.to_string()],
-        crate::select::Turn::Continuation,
+        ctx.keys(),
         ctx.accounts,
     ) else {
         return declined(NO_OTHER_PROFILE);
@@ -914,7 +928,7 @@ where
         now,
         usage: &usage,
         accounts: &accounts,
-        at_terminal: false,
+        api_keys_eligible: true,
         bus: &*bus,
         live: &live,
         audit: &recorder,
@@ -1104,7 +1118,11 @@ fn resume_turn(
         preset_session_id: None,
     };
     let driven = drive_with_meta(ctx, &r, &common, account.clone(), notes, &record)?;
-    let DriveResult { result, signal } = driven;
+    let DriveResult {
+        result,
+        signal,
+        refusal_usage,
+    } = driven;
 
     match result {
         Ok(mut outcome) => {
@@ -1166,7 +1184,16 @@ fn resume_turn(
             let not_continued = if collided {
                 None
             } else {
-                match retry_on_limit(ctx, &r, no_retry, account.as_ref(), &err, as_json, out) {
+                match retry_on_limit(
+                    ctx,
+                    &r,
+                    no_retry,
+                    account.as_ref(),
+                    &err,
+                    refusal_usage,
+                    as_json,
+                    out,
+                ) {
                     Some(LimitOutcome::Continued(done)) => return done,
                     Some(LimitOutcome::NotContinued(why)) => Some(why),
                     None => None,
@@ -1967,7 +1994,7 @@ fn drive_with_meta_report(
             if r.harness == Harness::Claude
                 && ctx.cfg.claude.profiles.contains(&account.profile) =>
         {
-            settle_profile_turn(ctx, account, &r.model, &mut driven.result);
+            driven.refusal_usage = settle_profile_turn(ctx, account, &r.model, &mut driven.result);
         }
         _ => {}
     }
@@ -2082,6 +2109,7 @@ fn supervise_and_parse(
                         }))
                         .annotate(&run_ctx)),
                     signal: None,
+                    refusal_usage: None,
                 },
                 None,
             );
@@ -2112,6 +2140,7 @@ fn supervise_and_parse(
                     }))
                     .annotate(&run_ctx)),
                 signal,
+                refusal_usage: None,
             },
             None,
         );
@@ -2135,7 +2164,14 @@ fn supervise_and_parse(
         }
         (None, parsed) => parsed.map_err(|e| e.annotate(&run_ctx)),
     };
-    (DriveResult { result, signal }, cost)
+    (
+        DriveResult {
+            result,
+            signal,
+            refusal_usage: None,
+        },
+        cost,
+    )
 }
 
 /// The cost a parsed turn reported, succeeded, refused or limited.
@@ -2215,48 +2251,96 @@ fn settle_key_turn(
     }
 }
 
-/// When a profile turn ended in a usage limit whose refusal carried a reset
-/// time still ahead, raises the flag of the bucket the refusal exhausted in
-/// the profile's limits file and publishes the file. A limit without one
-/// costs a warning and raises nothing, as does a file that cannot be
-/// written; the turn's outcome stands either way.
+/// When a profile turn ended in a usage limit, raises the flag of the bucket
+/// the refusal exhausted in the profile's limits file and publishes the file.
+/// A refusal carrying a reset time still ahead flags its bucket until then.
+/// One without reads usage once, and flags the weekly bucket the reading
+/// shows spent until that window's published reset
+/// ([`crate::select::spent_weekly`]); with no usable reading, or none spent,
+/// it costs a warning and raises nothing, as does a file that cannot be
+/// written. No usable reading adds a warning with the reason. The turn's
+/// outcome stands either way. Returns the usage read
+/// it made, if any.
 fn settle_profile_turn(
     ctx: &Ctx,
     account: &Account,
     model: &str,
     result: &mut std::result::Result<Outcome, HarnessError>,
-) {
+) -> Option<UsageSource> {
     let Err(HarnessError::Limited { message, limit, .. }) = &*result else {
-        return;
+        return None;
     };
+    let message = message.clone();
+    let kind = limit.as_deref().and_then(|l| l.kind.clone());
+    let ahead = limit.as_deref().and_then(|l| l.resets_at);
     let name = account.profile.as_str();
     let now = Timestamp::now();
-    let Some((info, until)) = limit
-        .as_deref()
-        .and_then(|l| l.resets_at.filter(|t| *t > now).map(|t| (l, t)))
-    else {
-        add_note(
-            result,
-            format!("{name} was not flagged exhausted: the limit carried no reset time"),
-        );
-        return;
-    };
     let fable = crate::glob::any_match(&ctx.cfg.claude.selection.fable_models, model);
-    let bucket = crate::limits::bucket_for(info.kind.as_deref(), fable);
+    let bucket = crate::limits::bucket_for(kind.as_deref(), fable);
+    let (bucket, until, usage) = match ahead.filter(|t| *t > now) {
+        Some(until) => (bucket, until, None),
+        None => {
+            let read = (ctx.usage)();
+            let spent = match &read {
+                UsageSource::Report(r) if r.daemon_online() => match r.profile(name) {
+                    Some(u) => {
+                        crate::select::spent_weekly(&ctx.cfg.claude.selection, u, bucket, now)
+                    }
+                    None => Err("no usage snapshot published".to_string()),
+                },
+                UsageSource::Report(_) => {
+                    Err("the usage daemon reports itself offline".to_string())
+                }
+                UsageSource::Unavailable(reason) => Err(reason.clone()),
+            };
+            let Ok(Some((bucket, until))) = spent else {
+                add_note(
+                    result,
+                    format!("{name} was not flagged exhausted: the limit carried no reset time"),
+                );
+                if let Err(reason) = spent {
+                    add_note(
+                        result,
+                        format!(
+                            "{name} had no usable usage reading to check its weekly window: \
+                             {reason}"
+                        ),
+                    );
+                }
+                return Some(read);
+            };
+            (bucket, until, Some(read))
+        }
+    };
     let mut flag = claude_usage_mqtt_core::Exhausted::new(
         now,
         Some(ctx.audit.lineage().invocation_id.clone()),
-        Some(message.clone()),
+        Some(message),
     );
     flag.until = Some(until);
-    flag.kind = info.kind.clone();
+    flag.kind = kind;
     match crate::limits::Limits::in_env(ctx.env).raise(name, bucket, flag, now) {
         Ok(file) => crate::limits::publish(ctx.bus, name, &file),
-        Err(e) => add_note(
-            result,
-            format!("could not record {name} as exhausted: {e:#}"),
-        ),
+        Err(e) => {
+            add_note(
+                result,
+                format!("could not record {name} as exhausted: {e:#}"),
+            );
+            return usage;
+        }
     }
+    // A read was made only for a refusal without a reset: the flag came from it.
+    if usage.is_some() {
+        add_note(
+            result,
+            format!(
+                "{name} was flagged {bucket} exhausted until {until}: the limit carried no \
+                 reset time and its {bucket} window reads at least {} %",
+                crate::select::READING_CEILING_PCT
+            ),
+        );
+    }
+    usage
 }
 
 /// Puts `note` among the turn's warnings, which reach stderr and the end
@@ -2862,7 +2946,7 @@ fn select_account(ctx: &Ctx, r: &Resolved, source: &UsageSource) -> Result<Selec
         ctx.now,
         source,
         &[],
-        ctx.turn(),
+        ctx.keys(),
         ctx.accounts,
     )?;
     Ok(selected(choice))
@@ -3244,7 +3328,7 @@ mod tests {
                 now: self.now,
                 usage,
                 accounts,
-                at_terminal: false,
+                api_keys_eligible: true,
                 bus: &crate::bus::NoBus,
                 live: &OFF,
                 audit: &self.audit,
@@ -4244,6 +4328,21 @@ mod tests {
         lines.join("\n")
     }
 
+    /// Raises a `general` flag on `profile` in the fixture's limits
+    /// directory, until a day after the fixture's clock: the state a refused
+    /// turn leaves a spent profile in.
+    fn flag_general(f: &Fixture, profile: &str) {
+        let mut flag = claude_usage_mqtt_core::Exhausted::new(
+            f.now,
+            None,
+            Some("You've hit your weekly limit".into()),
+        );
+        flag.until = Some(f.now + SignedDuration::from_hours(24));
+        crate::limits::Limits::in_env(&f.env)
+            .raise(profile, crate::limits::GENERAL, flag, f.now)
+            .unwrap();
+    }
+
     fn profile_limits(f: &Fixture, profile: &str) -> Option<crate::limits::LimitsFile> {
         let text =
             std::fs::read_to_string(f.path("state/ccc/limits").join(format!("{profile}.json")))
@@ -4300,6 +4399,9 @@ mod tests {
         assert_eq!(file.buckets.keys().collect::<Vec<_>>(), vec!["general"]);
     }
 
+    /// With no future reset and no usable reading (`pinned_run` answers
+    /// usage as unavailable; the other cases give a reading at 100 % that
+    /// cannot be used), the refusal warns with the reason and flags nothing.
     #[cfg(unix)]
     #[test]
     fn a_limited_profile_turn_without_a_future_reset_warns_and_raises_nothing() {
@@ -4314,6 +4416,82 @@ mod tests {
                 warned(
                     &completion,
                     &["team03 was not flagged exhausted: the limit carried no reset time"]
+                ),
+                "{label}: {:?}",
+                completion.end.warnings
+            );
+            assert!(
+                warned(
+                    &completion,
+                    &[
+                        "team03 had no usable usage reading to check its weekly window: \
+                       not consulted"
+                    ]
+                ),
+                "{label}: {:?}",
+                completion.end.warnings
+            );
+            assert!(profile_limits(&f, "team03").is_none(), "{label}");
+        }
+
+        // A report at 100 % that gives no usable reading either, each with
+        // its reason: the daemon's status, and how team03's snapshot differs
+        // from a fresh one.
+        type Snapshot = fn(ProfileUsage) -> ProfileUsage;
+        let cases: [(&str, &str, Snapshot, &str); 4] = [
+            (
+                "offline",
+                "offline",
+                |u| u,
+                "the usage daemon reports itself offline",
+            ),
+            (
+                "carried",
+                "online",
+                |u| ProfileUsage {
+                    stale_reason: Some("rate limited by the API".into()),
+                    ..u
+                },
+                "the reading is carried forward (rate limited by the API)",
+            ),
+            (
+                "stale",
+                "online",
+                |u| ProfileUsage {
+                    updated_at: u.updated_at - SignedDuration::from_hours(2),
+                    ..u
+                },
+                "the reading is 120 min old",
+            ),
+            (
+                "unpublished",
+                "online",
+                |u| ProfileUsage {
+                    profile: "team04".into(),
+                    ..u
+                },
+                "no usage snapshot published",
+            ),
+        ];
+        for (label, daemon, alter, reason) in cases {
+            let mut f = Fixture::new(&format!("run-profile-limited-{label}"));
+            f.token("team03");
+            f.claude_script(&refused_stream(None));
+            let usage = || {
+                UsageSource::Report(UsageReport {
+                    profiles: vec![alter(snapshot(Timestamp::now(), "team03", 0.0, 100.0))],
+                    daemon_status: Some(daemon.to_string()),
+                })
+            };
+            let (completion, _) = bus_run(&f, Some("team03"), &usage, vec![]);
+            assert_eq!(completion, crate::harness::EXIT_LIMITED, "{label}");
+            assert!(
+                warned(
+                    &completion,
+                    &[
+                        "team03 had no usable usage reading to check its weekly window: ",
+                        reason
+                    ]
                 ),
                 "{label}: {:?}",
                 completion.end.warnings
@@ -7751,65 +7929,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_limit_continuation_is_not_drawn_to_a_second_draining_account() {
-        use crate::tuning::{Tuning, TuningLayer};
-        let _lock = test_io_lock();
-        let mut f = Fixture::new("run-limited-drain");
-        let names = ["spent", "second", "midweek"];
-        f.cfg.claude.profiles = names.iter().map(|p| p.to_string()).collect();
-        for p in names {
-            f.token(p);
-        }
-        f.cfg.tuning = Tuning::default().overlay(&TuningLayer {
-            weekly_reset_earlier: Some(SignedDuration::from_hours(2)),
-            ..TuningLayer::default()
-        });
-        claude_turns(
-            &mut f,
-            &[limited_turn("9f22dd1b-aaaa"), OK_RESULT.to_string()],
-        );
-        // General remainder 0.1 at 1.1 h, 0.4 at 3.1 h and 4.9 at 28.1 h.
-        // With the 2 h default: 1.000, 0.364, 0.188; without it 0.129 and
-        // 0.174 for the last two.
-        let now = f.now;
-        let usage = move || {
-            let drain = |name: &str, util_g: f64, resets_in_h: f64| {
-                let mut s = snapshot(now, name, 0.0, util_g);
-                s.windows[1].resets_at = now
-                    .checked_add(SignedDuration::from_secs_f64(resets_in_h * 3600.0))
-                    .ok();
-                s
-            };
-            report(vec![
-                drain("spent", 99.9, 1.1),
-                drain("second", 99.6, 3.1),
-                drain("midweek", 95.1, 28.1),
-            ])
-        };
-
-        let (completion, _) = limited_run(&f, &usage, None);
-        assert_eq!(completion, 0);
-        let inv = f.audit.lineage().invocation_id.clone();
-        assert_eq!(
-            spawned_profiles(&f),
-            vec![
-                (inv.clone(), Some("spent".to_string())),
-                (inv, Some("midweek".to_string())),
-            ]
-        );
-        assert!(
-            completion
-                .end
-                .warnings
-                .iter()
-                .any(|w| w.contains("spent hit a usage limit") && w.contains("on midweek")),
-            "{:?}",
-            completion.end.warnings
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn a_limit_continuation_records_its_selection_notes() {
         let _lock = test_io_lock();
         let mut f = Fixture::new("run-limited-notes");
@@ -8244,6 +8363,7 @@ mod tests {
                 &mut f,
                 &[limited_turn("9f22dd1b-aaaa"), OK_RESULT.to_string()],
             );
+            flag_general(&f, "team04");
             let usage = || {
                 report(vec![
                     snapshot(Timestamp::now(), "team03", 0.0, 10.0),
@@ -8274,6 +8394,167 @@ mod tests {
             assert_eq!(record.profile.as_deref(), Some("team"));
             assert_eq!(record.auth, Some(ClaudeAuth::ApiKey));
         }
+    }
+
+    /// A profile `team03` and a key `team`; the child is refused with a
+    /// rate-limit event resetting at `resets_at` (none when `None`), then
+    /// succeeds. Usage reads `team03`'s general window at `util_g`, resetting
+    /// 100 h after `now`, the same on every read. Returns the fixture, the
+    /// completion, `now` and how many usage reads the run made.
+    #[cfg(unix)]
+    fn refused_run(
+        label: &str,
+        util_g: f64,
+        resets_at: Option<i64>,
+    ) -> (Fixture, Completion, Timestamp, usize) {
+        refused_run_on(label, resets_at, false, |now| {
+            snapshot(now, "team03", 0.0, util_g)
+        })
+    }
+
+    /// [`refused_run`] with `team03`'s snapshot built by `reading` from
+    /// `now`, and the turn's model a Fable model when `fable`.
+    #[cfg(unix)]
+    fn refused_run_on(
+        label: &str,
+        resets_at: Option<i64>,
+        fable: bool,
+        reading: impl Fn(Timestamp) -> ProfileUsage + Sync,
+    ) -> (Fixture, Completion, Timestamp, usize) {
+        let mut f = Fixture::new(label);
+        f.cfg.claude.profiles = vec!["team03".into()];
+        if fable {
+            f.cfg.claude.selection.fable_models = vec!["*haiku*".into()];
+        }
+        f.token("team03");
+        api_key(&mut f, "team");
+        claude_turns(&mut f, &[refused_stream(resets_at), OK_RESULT.to_string()]);
+        let now = Timestamp::now();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let usage = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            report(vec![reading(now)])
+        };
+        let (completion, text) = keyed_limited_run(&f, &usage);
+        assert_eq!(completion, 0, "{label}: {text}");
+        let inv = f.audit.lineage().invocation_id.clone();
+        assert_eq!(
+            spawned_profiles(&f),
+            vec![
+                (inv.clone(), Some("team03".to_string())),
+                (inv, Some("team".to_string())),
+            ],
+            "{label}"
+        );
+        (f, completion, now, reads.into_inner())
+    }
+
+    /// A selection after [`refused_run`], reading its limits file, takes the
+    /// key `team` over the flagged `team03`.
+    #[cfg(unix)]
+    fn assert_next_selection_takes_key(f: &Fixture, now: Timestamp, util_g: f64) {
+        let usage = move || report(vec![snapshot(now, "team03", 0.0, util_g)]);
+        let accounts = || crate::budget::bus_accounts(&f.cfg, &f.env, f.now, &crate::bus::NoBus);
+        let ctx = f.ctx_with_accounts(&usage, &accounts);
+        let picked = select_account(&ctx, &resolved(), &usage()).unwrap();
+        assert_eq!(picked.account.profile, "team", "{util_g}");
+        assert!(
+            picked
+                .notes
+                .iter()
+                .any(|n| n.contains("using API key team")),
+            "{util_g}: {:?}",
+            picked.notes
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_read_at_100_is_tried_and_its_refusal_flag_remembered() {
+        let _lock = test_io_lock();
+        let resets_at = Timestamp::now().as_second() + 86_400;
+        let (f, _, now, reads) = refused_run("run-read-at-100", 100.0, Some(resets_at));
+        // The turn's selection and the continuation's.
+        assert_eq!(reads, 2);
+        let file = profile_limits(&f, "team03").expect("limits file written");
+        assert_eq!(file.buckets.keys().collect::<Vec<_>>(), vec!["general"]);
+        assert_next_selection_takes_key(&f, now, 100.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_without_a_reset_flags_a_weekly_window_read_at_the_cap() {
+        let _lock = test_io_lock();
+        // A refusal with no limit info, and one whose limit info carries a
+        // reset already past: the flag keeps the limit's kind.
+        let past = Timestamp::now().as_second() - 1;
+        let cases = [
+            (None, None),
+            (Some(past), Some("seven_day_overage_included")),
+        ];
+        for (resets_at, kind) in cases {
+            for util_g in [99.9, 100.0] {
+                let (f, completion, now, reads) =
+                    refused_run("run-no-reset-at-cap", util_g, resets_at);
+                // The turn's selection and the settling; the continuation
+                // reuses the settling's read.
+                assert_eq!(reads, 2, "{util_g}");
+                let file = profile_limits(&f, "team03").expect("limits file written");
+                assert_eq!(file.buckets.keys().collect::<Vec<_>>(), vec!["general"]);
+                let flag = &file.buckets["general"];
+                assert_eq!(flag.until, at(now, 100), "{util_g}");
+                assert_eq!(flag.kind.as_deref(), kind, "{util_g}");
+                assert!(
+                    warned(&completion, &["team03 was flagged general exhausted until"]),
+                    "{util_g}: {:?}",
+                    completion.end.warnings
+                );
+                assert_next_selection_takes_key(&f, now, util_g);
+            }
+        }
+    }
+
+    /// A Fable turn refused without a reset, its Fable window below the cap
+    /// and its general window at it, flags `general` until the general reset.
+    #[cfg(unix)]
+    #[test]
+    fn a_fable_refusal_without_a_reset_flags_a_general_window_read_at_the_cap() {
+        let _lock = test_io_lock();
+        let (f, completion, now, _) =
+            refused_run_on("run-no-reset-fable-general", None, true, |now| {
+                let mut u = snapshot(now, "team03", 0.0, 100.0);
+                u.windows.push(UsageWindow {
+                    key: "7-day_fable".to_string(),
+                    utilization: 50.0,
+                    resets_at: at(now, 50),
+                });
+                u
+            });
+        let file = profile_limits(&f, "team03").expect("limits file written");
+        assert_eq!(file.buckets.keys().collect::<Vec<_>>(), vec!["general"]);
+        assert_eq!(file.buckets["general"].until, at(now, 100));
+        assert!(
+            warned(&completion, &["team03 was flagged general exhausted until"]),
+            "{:?}",
+            completion.end.warnings
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_without_a_reset_below_the_cap_only_warns() {
+        let _lock = test_io_lock();
+        let (f, completion, _, _) = refused_run("run-no-reset-below-cap", 99.0, None);
+        assert!(
+            warned(
+                &completion,
+                &["team03 was not flagged exhausted: the limit carried no reset time"]
+            ),
+            "{:?}",
+            completion.end.warnings
+        );
+        assert!(!warned(&completion, &["had no usable usage reading"]));
+        assert!(profile_limits(&f, "team03").is_none());
     }
 
     /// Starts the fixture's audit as `ccc run explorer <prompt>` and returns
@@ -8750,14 +9031,15 @@ mod tests {
                     OK_RESULT.to_string(),
                 ],
             );
+            // Both 5-hour windows spent at first, team04's free later.
             let now = Timestamp::now();
             let spent = report(vec![
-                snapshot(now, "team03", 0.0, 100.0),
-                snapshot(now, "team04", 0.0, 100.0),
+                snapshot(now, "team03", 100.0, 10.0),
+                snapshot(now, "team04", 100.0, 10.0),
             ]);
             let later = if profile_able {
                 report(vec![
-                    snapshot(now, "team03", 0.0, 100.0),
+                    snapshot(now, "team03", 100.0, 10.0),
                     snapshot(now, "team04", 0.0, 10.0),
                 ])
             } else {
@@ -8806,7 +9088,11 @@ mod tests {
         let terminal = ctx.at_terminal();
         let picked = select_account(&terminal, &resolved(), &usage()).unwrap();
         assert_eq!(picked.account.profile, "team03");
-        // The same selection outside a launch takes the key.
+        // With team03 flagged, the same selection outside a launch takes the
+        // key.
+        flag_general(&f, "team03");
+        let picked = select_account(&terminal, &resolved(), &usage()).unwrap();
+        assert_eq!(picked.account.profile, "team03");
         let picked = select_account(&ctx, &resolved(), &usage()).unwrap();
         assert_eq!(picked.account.profile, "team");
         assert!(
@@ -8915,7 +9201,12 @@ mod tests {
         let (completion, _) = limited_run(&f, &two_usable_profiles, None);
         assert_eq!(completion, 0);
 
-        let ctx = f.ctx(&two_usable_profiles);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let usage = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            two_usable_profiles()
+        };
+        let ctx = f.ctx(&usage);
         let mut out: Vec<u8> = Vec::new();
         let completion = resume_with(
             &ctx,
@@ -8929,6 +9220,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(completion, 0);
+        // The resume's selection, and the settling of the refusal, which
+        // carried no reset and finds team03 below the cap; the continuation
+        // is chosen on the settling's read.
+        assert_eq!(reads.into_inner(), 2);
+        assert!(
+            warned(
+                &completion,
+                &["team03 was not flagged exhausted: the limit carried no reset time"]
+            ),
+            "{:?}",
+            completion.end.warnings
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("profile=team04"), "{text}");
         assert_eq!(f.call("prompt-2"), "again");
@@ -8944,6 +9247,44 @@ mod tests {
             })
             .collect();
         assert_eq!(spawned, vec![Some(M5), Some(H1), Some(H1)]);
+    }
+
+    /// A refusal whose settling finds usage unreadable is not continued: the
+    /// continuation is chosen on that same read, which only falls back to
+    /// configured order, and makes no second one.
+    #[cfg(unix)]
+    #[test]
+    fn a_limited_turn_whose_settling_read_fails_is_not_continued() {
+        let _lock = test_io_lock();
+        let mut f = Fixture::new("run-limited-unread");
+        f.token("team03");
+        f.token("team04");
+        claude_turns(
+            &mut f,
+            &[limited_turn("9f22dd1b-aaaa"), OK_RESULT.to_string()],
+        );
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let usage = || match reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => two_usable_profiles(),
+            _ => UsageSource::Unavailable("broker down".into()),
+        };
+        let (completion, _) = limited_run(&f, &usage, None);
+        assert_eq!(completion, crate::harness::EXIT_LIMITED);
+        assert_eq!(reads.into_inner(), 2);
+        assert_eq!(spawned_profiles(&f).len(), 1);
+        assert!(
+            warned(&completion, &["team03 hit a usage limit", NO_OTHER_PROFILE]),
+            "{:?}",
+            completion.end.warnings
+        );
+        assert!(
+            warned(
+                &completion,
+                &["team03 had no usable usage reading to check its weekly window: broker down"]
+            ),
+            "{:?}",
+            completion.end.warnings
+        );
     }
 
     #[cfg(unix)]

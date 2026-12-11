@@ -48,7 +48,8 @@ use crate::usage::{ProfileUsage, UsageReport, UsageSource};
 /// One weekly bucket the account actually has.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bucket {
-    /// Percent of the tightest matching window spent.
+    /// Percent of the tightest matching window spent, capped at
+    /// [`READING_CEILING_PCT`].
     pub util: f64,
     /// Hours until `resets_at`, floored by `min_time_left_h`.
     pub hours: f64,
@@ -61,7 +62,7 @@ pub struct Bucket {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scored {
     pub profile: String,
-    /// Percent of the 5-hour window spent.
+    /// Percent of the 5-hour window spent, capped at [`READING_CEILING_PCT`].
     pub util5: f64,
     /// `None`: no window matched `general_windows`; the account has no general
     /// weekly bucket, either because it is not entitled to one or because the
@@ -79,8 +80,8 @@ pub struct Scored {
     pub weight: f64,
     pub gate5: f64,
     pub score: f64,
-    /// The hold that zeroed this profile's weekly term, when its general
-    /// bucket is not spent: the one whose release would help first.
+    /// The hold that zeroed this profile's weekly term: the one whose
+    /// release would help first.
     pub held: Option<Hold>,
     pub usable: bool,
     /// Why this profile is unusable; always `None` for a candidate.
@@ -169,8 +170,8 @@ pub struct ReserveHold {
 }
 
 /// The interactive reserve for one selection: each listed profile that is in
-/// `candidates` and has a fresh, readable general bucket below 100 % with no
-/// `general` flag in force, farthest real reset first (a window without one
+/// `candidates` and has a fresh, readable general bucket with no `general`
+/// flag in force, farthest real reset first (a window without one
 /// as `now + 168 h`; ties in list order), holds what it has left of what the
 /// earlier ones lacked, until `interactive_reserve_pct` points are held. Empty
 /// without a report.
@@ -197,7 +198,7 @@ pub fn interactive_holds(
             let usage = report.profile(p)?;
             readable(sel, usage, now).ok()?;
             let (w, order) = general_window(sel, usage, now)?;
-            (w.utilization < 100.0).then_some((p, w.utilization, order, w.resets_at))
+            Some((p, spent_pct(w), order, w.resets_at))
         })
         .collect();
     // A stable sort keeps list order among equal resets.
@@ -348,33 +349,11 @@ struct Features {
     moved_f: Option<ResetApplied>,
 }
 
-/// The kind of turn being selected for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Turn {
-    /// A fresh one-shot turn: API keys are considered and the
-    /// `[claude.selection] weekly_reset_earlier_h` default is applied, because
-    /// a refusal at a limit is continued once on another account.
-    OneShot,
-    /// The continuation of a usage-limited one-shot turn: API keys are
-    /// considered, and the `[claude.selection] weekly_reset_earlier_h` default
-    /// is not applied, because a continuation is not continued again.
-    Continuation,
-    /// A turn at the terminal: no API key is considered, and the
-    /// `[claude.selection] weekly_reset_earlier_h` default is not applied,
-    /// because nothing continues it.
-    Terminal,
-}
-
-impl Turn {
-    /// Whether API keys are considered for this turn.
-    pub fn keys_eligible(self) -> bool {
-        self != Turn::Terminal
-    }
-
-    /// Whether the `[claude.selection] weekly_reset_earlier_h` default applies.
-    pub fn applies_reset_default(self) -> bool {
-        self == Turn::OneShot
-    }
+/// Whether a selection may overflow to an API key.
+#[derive(Clone, Copy)]
+pub struct Keys {
+    /// False for a turn at the terminal: no key is considered.
+    pub eligible: bool,
 }
 
 /// What selection made of the API keys.
@@ -443,9 +422,7 @@ pub struct Choice {
 /// and some candidate has no flag in force for the model, preference order
 /// does.
 ///
-/// Profiles and keys named in `exclude` are not considered at all. A turn at
-/// the terminal considers no key. A turn at the terminal and the continuation
-/// of a limited turn score without `tuning`'s global weekly-reset default.
+/// Profiles and keys named in `exclude` are not considered at all.
 ///
 /// `accounts` is the account read: called at most once, always when there is
 /// a candidate profile, and otherwise only when a key passes the gates that
@@ -464,19 +441,9 @@ pub fn choose(
     now: Timestamp,
     usage: &UsageSource,
     exclude: &[String],
-    turn: Turn,
+    keys: Keys,
     accounts: &dyn Fn() -> Accounts,
 ) -> Result<Choice> {
-    let without_default;
-    let tuning = if !turn.applies_reset_default() && tuning.weekly_reset_earlier.is_some() {
-        without_default = Tuning {
-            weekly_reset_earlier: None,
-            ..tuning.clone()
-        };
-        &without_default
-    } else {
-        tuning
-    };
     let mut candidates: Vec<Account> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut looked_for: Vec<String> = Vec::new();
@@ -546,7 +513,7 @@ pub fn choose(
             .cloned()
             .expect("the scored profiles are the candidate profiles")
     };
-    let keys_ineligible = !turn.keys_eligible() || claude.api_keys.is_empty();
+    let keys_ineligible = !keys.eligible || claude.api_keys.is_empty();
 
     // `quota`: a profile scoring above zero with both reserves in force.
     let mut scored = score(Holds {
@@ -1220,15 +1187,7 @@ fn score_one(
     let barred = hold_i > 0.0 && remainder_g - hold_i <= 0.0;
     let unweighted = match spend {
         _ if barred => {
-            // Releasing the interactive reserve helps only a profile with
-            // something left in every bucket the model draws on.
-            let fable_left = match spend {
-                Spend::Fable { fable, .. } => fable.util < 100.0,
-                Spend::General { .. } => true,
-            };
-            if general.util < 100.0 && fable_left {
-                out.held = Some(Hold::Interactive);
-            }
+            out.held = Some(Hold::Interactive);
             0.0
         }
         Spend::Fable { general, fable } => {
@@ -1253,7 +1212,7 @@ fn score_one(
                 _ => 0.0,
             };
             let effective = remainder_g - reserve_for_fable - hold_i;
-            if reserve_for_fable > 0.0 && effective <= 0.0 && general.util < 100.0 {
+            if reserve_for_fable > 0.0 && effective <= 0.0 {
                 out.held = Some(Hold::Fable);
             }
             f.gate5 * effective.max(0.0) / general.hours
@@ -1383,6 +1342,33 @@ fn readable(
     Ok(())
 }
 
+/// The weekly bucket a refusal with no reset time spent, by this reading, and
+/// the published reset its flag runs to. The refused `bucket`'s window
+/// counts as spent when it reads at least [`READING_CEILING_PCT`] and
+/// publishes a reset after `now`; for `fable` the general window is checked
+/// next, since a Fable turn spends both. `Ok(None)` for `five_hour` and when
+/// no window checked is spent; `Err` with the reason for a reading selection
+/// would not score.
+pub fn spent_weekly(
+    sel: &SelectionConfig,
+    usage: &ProfileUsage,
+    bucket: &str,
+    now: Timestamp,
+) -> Result<Option<(&'static str, Timestamp)>, String> {
+    readable(sel, usage, now).map_err(|(_, why)| why)?;
+    let general = (limits::GENERAL, &sel.general_windows);
+    let order = match bucket {
+        limits::GENERAL => vec![general],
+        limits::FABLE => vec![(limits::FABLE, &sel.fable_windows), general],
+        _ => Vec::new(),
+    };
+    Ok(order.into_iter().find_map(|(spent, patterns)| {
+        let w = tightest(usage, patterns)?;
+        let reset = w.resets_at.filter(|t| *t > now)?;
+        (w.utilization >= READING_CEILING_PCT).then_some((spent, reset))
+    }))
+}
+
 /// The tightest general weekly window and its reset: as published, or
 /// `now + 168 h` for a window published without one.
 fn general_window<'a>(
@@ -1407,10 +1393,7 @@ fn features(
     now: Timestamp,
 ) -> Features {
     // An absent 5-hour window is a window nothing has been spent in yet.
-    let util5 = usage
-        .window(FIVE_HOUR)
-        .map(|w| w.utilization)
-        .unwrap_or(0.0);
+    let util5 = usage.window(FIVE_HOUR).map(spent_pct).unwrap_or(0.0);
 
     let priority = tuning.priority(&usage.profile, model);
     // The override moves each bucket's reset before the floor applies, so a
@@ -1426,7 +1409,7 @@ fn features(
     let general = window_g.map(|w| {
         let resets_at = effective(reset_g, moved_g);
         Bucket {
-            util: w.utilization,
+            util: spent_pct(w),
             hours: hours_until(now, resets_at, sel.min_time_left_h),
             resets_at,
         }
@@ -1437,7 +1420,7 @@ fn features(
     let fable = window_f.zip(reset_f).map(|(w, reset)| {
         let resets_at = effective(reset, moved_f);
         Bucket {
-            util: w.utilization,
+            util: spent_pct(w),
             hours: hours_until(now, resets_at, sel.min_time_left_h),
             resets_at,
         }
@@ -1455,6 +1438,18 @@ fn features(
         moved_g,
         moved_f,
     }
+}
+
+/// The most a reading counts as spent, in percent. The usage endpoint rounds,
+/// so a published 100 % can still have quota behind it: a reading is never
+/// treated as spent, and only an exhausted flag, raised by a real refusal,
+/// takes a bucket out.
+pub(crate) const READING_CEILING_PCT: f64 = 99.9;
+
+/// The percent of `w` spent, as selection scores it: the published value,
+/// capped at [`READING_CEILING_PCT`].
+fn spent_pct(w: &crate::usage::UsageWindow) -> f64 {
+    w.utilization.min(READING_CEILING_PCT)
 }
 
 /// The tightest (highest-utilisation) window matching any of `patterns`. The
@@ -2342,36 +2337,38 @@ mod tests {
         let sel = SelectionConfig::default();
         let model = "claude-opus-5[1M]";
 
-        // No reserve re-score: the tier note stands alone.
+        // No reserve re-score: the tier note stands alone. A general bucket
+        // read at 100 % keeps 0.1 points and a tier-1 place.
         let r = report(vec![
             profile("ramp", 92.0, 40.0, None),
-            profile("spent", 0.0, 100.0, None),
+            profile("full", 0.0, 100.0, None),
             profile("fine", 0.0, 40.0, None),
         ]);
         let scored = score_all(
             &sel,
             &tun(),
-            &names(&["ramp", "spent", "fine"]),
+            &names(&["ramp", "full", "fine"]),
             &r,
             model,
             now(),
         );
         assert_eq!(scored[0].notes, vec!["in the 5-hour ramp"]);
-        assert_eq!(scored[1].notes, vec!["weekly score is zero"]);
+        assert_eq!(scored[1].notes, Vec::<String>::new());
+        assert_eq!(scored[1].tier(), Some(1));
         assert_eq!(scored[2].notes, Vec::<String>::new());
         assert_eq!(scored[2].tier(), Some(1));
 
-        // The reserve zeroes all three. With it in force the row it alone
-        // zeroed says so; a spent bucket is zero whatever the reserve does.
+        // The reserve zeroes all three, and each row it zeroed outside the
+        // ramp says so.
         let r = report(vec![
             profile("ramp", 92.0, 80.0, Some(10.0)),
-            profile("spent", 0.0, 100.0, Some(10.0)),
+            profile("full", 0.0, 100.0, Some(10.0)),
             profile("fine", 0.0, 90.0, Some(10.0)),
         ]);
-        let all = names(&["ramp", "spent", "fine"]);
+        let all = names(&["ramp", "full", "fine"]);
         let held = score_all(&sel, &tun(), &all, &r, model, now());
         assert_eq!(held[0].notes, vec!["in the 5-hour ramp"]);
-        assert_eq!(held[1].notes, vec!["weekly score is zero"]);
+        assert_eq!(held[1].notes, vec![HELD_FOR_FABLE]);
         assert_eq!(held[2].notes, vec![HELD_FOR_FABLE]);
 
         // Re-scored without it, the reserve note comes first and the tier
@@ -2382,10 +2379,7 @@ mod tests {
             scored[0].note().unwrap(),
             format!("{reserve}; in the 5-hour ramp")
         );
-        assert_eq!(
-            scored[1].note().unwrap(),
-            format!("{reserve}; weekly score is zero")
-        );
+        assert_eq!(scored[1].note().unwrap(), reserve);
         assert_eq!(scored[2].note().unwrap(), reserve);
         // ramp and fine both score 0.1 after the re-score; fine has headroom.
         assert!((scored[0].score - scored[2].score).abs() < 1e-9);
@@ -2706,8 +2700,8 @@ mod tests {
         (dir, cfg, r)
     }
 
-    fn drain_pick(cfg: &ClaudeConfig, tuning: &Tuning, r: &UsageSource, turn: Turn) -> Choice {
-        pick_read(cfg, tuning, OPUS, r, &[], Accounts::default(), turn)
+    fn drain_pick(cfg: &ClaudeConfig, tuning: &Tuning, r: &UsageSource) -> Choice {
+        pick_read(cfg, tuning, OPUS, r, &[], Accounts::default(), true)
             .0
             .unwrap()
     }
@@ -2721,19 +2715,19 @@ mod tests {
         let (_dir, mut cfg, r) = drain_scenario(None);
 
         // The defaults: no reset default, so the remainder loses.
-        let c = drain_pick(&cfg, &tun(), &r, Turn::OneShot);
+        let c = drain_pick(&cfg, &tun(), &r);
         assert_eq!(c.account.profile, "midweek");
         assert!((row(&c, "nearly").general.unwrap().hours - 1.1).abs() < 1e-9);
 
         // The reset default under a 1.0 h floor still loses: 0.1 / 1.0.
         cfg.selection.min_time_left_h = 1.0;
-        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        let c = drain_pick(&cfg, &reset_default(2), &r);
         assert_eq!(c.account.profile, "midweek");
         assert!((row(&c, "nearly").score - 0.1).abs() < 1e-9);
 
         // Both: 0.1 / 0.1.
         cfg.selection.min_time_left_h = SelectionConfig::default().min_time_left_h;
-        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        let c = drain_pick(&cfg, &reset_default(2), &r);
         assert_eq!(c.account.profile, "nearly");
         let nearly = row(&c, "nearly");
         assert_eq!(nearly.general.unwrap().hours, 0.1);
@@ -2745,181 +2739,42 @@ mod tests {
         // 0.1 general left against 10.3 Fable: the reserve (0.5 × 10.3)
         // holds all of it, so the drain does not reach a non-Fable turn.
         let (_dir, mut cfg, r) = drain_scenario(Some(89.7));
-        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        let c = drain_pick(&cfg, &reset_default(2), &r);
         assert_eq!(c.account.profile, "midweek");
         let nearly = row(&c, "nearly");
         assert_eq!(nearly.general.unwrap().hours, 0.1);
         assert_eq!((nearly.score, nearly.held), (0.0, Some(Hold::Fable)));
 
         cfg.selection.reserve_general_for_fable = false;
-        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        let c = drain_pick(&cfg, &reset_default(2), &r);
         assert_eq!(c.account.profile, "nearly");
         assert!((row(&c, "nearly").score - 1.0).abs() < 1e-9);
     }
 
     #[test]
-    fn the_reset_default_is_not_applied_at_the_terminal() {
+    fn the_reset_default_is_applied_to_a_selection_without_keys() {
+        // The selection a launch makes: keys ineligible, the global offset
+        // applied all the same.
         let (_dir, cfg, r) = drain_scenario(None);
-
-        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::Terminal);
-        assert_eq!(c.account.profile, "midweek");
-        let nearly = row(&c, "nearly");
-        assert!((nearly.general.unwrap().hours - 1.1).abs() < 1e-9);
-        assert!(nearly.notes.is_empty(), "{nearly:?}");
-
-        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        let c = pick_read(
+            &cfg,
+            &reset_default(2),
+            OPUS,
+            &r,
+            &[],
+            Accounts::default(),
+            false,
+        )
+        .0
+        .unwrap();
         assert_eq!(c.account.profile, "nearly");
-
-        // A profile's own override still moves its reset at the terminal.
-        let own = reset_default(2).overlay(&TuningLayer {
-            accounts: BTreeMap::from([(
-                "nearly".to_string(),
-                AccountLayer {
-                    priority: priority(
-                        None,
-                        Some(WeeklyReset::EarlierBy(SignedDuration::from_hours(2))),
-                    ),
-                    ..AccountLayer::default()
-                },
-            )]),
-            ..TuningLayer::default()
-        });
-        let c = drain_pick(&cfg, &own, &r, Turn::Terminal);
-        assert_eq!(c.account.profile, "nearly");
+        assert_eq!(c.keys, KeyDecision::Ineligible);
         let nearly = row(&c, "nearly");
         assert_eq!(nearly.general.unwrap().hours, 0.1);
         assert_eq!(nearly.notes.len(), 1, "{nearly:?}");
         assert!(
-            !nearly.notes[0].contains("[claude.selection]"),
+            nearly.notes[0].ends_with("([claude.selection] weekly_reset_earlier_h)"),
             "{nearly:?}"
-        );
-    }
-
-    /// No Fable window and the 5-hour gate at 1. General remainder and real
-    /// reset: `spent` 0.1 points at 1.1 h, `second` 0.4 at 3.1 h, `midweek`
-    /// 4.9 at 28.1 h. Under a 2 h reset default `second` (0.364) beats
-    /// `midweek` (0.188); without it `midweek` (0.174) beats `second` (0.129).
-    fn continuation_scenario() -> (crate::testutil::TempDir, ClaudeConfig, UsageSource) {
-        let names = ["spent", "second", "midweek"];
-        let dir = crate::testutil::TempDir::new("select-continuation");
-        for p in names {
-            dir.write_file(&format!("{p}.token"), "t\n", 0o600);
-        }
-        let cfg = claude_config(dir.path(), &names);
-        let usage = |name: &str, util_g: f64, resets_in_h: f64| ProfileUsage {
-            profile: name.to_string(),
-            auth: AuthState::Ok,
-            stale_reason: None,
-            updated_at: now(),
-            windows: vec![
-                window(FIVE_HOUR, 0.0, 3),
-                UsageWindow {
-                    key: "seven_day".to_string(),
-                    utilization: util_g,
-                    resets_at: Some(
-                        now()
-                            .checked_add(SignedDuration::from_secs_f64(resets_in_h * 3600.0))
-                            .unwrap(),
-                    ),
-                },
-            ],
-        };
-        let r = reported(vec![
-            usage("spent", 99.9, 1.1),
-            usage("second", 99.6, 3.1),
-            usage("midweek", 95.1, 28.1),
-        ]);
-        (dir, cfg, r)
-    }
-
-    #[test]
-    fn a_limit_continuation_is_chosen_without_the_reset_default() {
-        let (_dir, cfg, r) = continuation_scenario();
-        let pick = |tuning: &Tuning, turn: Turn| {
-            pick_read(
-                &cfg,
-                tuning,
-                OPUS,
-                &r,
-                &["spent"],
-                Accounts::default(),
-                turn,
-            )
-            .0
-            .unwrap()
-        };
-
-        let c = pick(&reset_default(2), Turn::OneShot);
-        assert_eq!(c.account.profile, "second");
-        let second = row(&c, "second");
-        assert!((second.score - 0.4 / 1.1).abs() < 1e-9, "{second:?}");
-        assert_eq!(second.notes.len(), 1, "{second:?}");
-        assert!(
-            second.notes[0].ends_with("([claude.selection] weekly_reset_earlier_h)"),
-            "{second:?}"
-        );
-
-        let c = pick(&reset_default(2), Turn::Continuation);
-        assert_eq!(c.account.profile, "midweek");
-        assert!((row(&c, "midweek").score - 4.9 / 28.1).abs() < 1e-9);
-        let second = row(&c, "second");
-        assert!((second.general.unwrap().hours - 3.1).abs() < 1e-9);
-        assert!(second.notes.is_empty(), "{second:?}");
-
-        // A profile's own override still moves its reset for a continuation.
-        let own = reset_default(2).overlay(&TuningLayer {
-            accounts: BTreeMap::from([(
-                "second".to_string(),
-                AccountLayer {
-                    priority: priority(
-                        None,
-                        Some(WeeklyReset::EarlierBy(SignedDuration::from_hours(2))),
-                    ),
-                    ..AccountLayer::default()
-                },
-            )]),
-            ..TuningLayer::default()
-        });
-        let c = pick(&own, Turn::Continuation);
-        assert_eq!(c.account.profile, "second");
-        let second = row(&c, "second");
-        assert!((second.general.unwrap().hours - 1.1).abs() < 1e-9);
-        assert_eq!(second.notes.len(), 1, "{second:?}");
-        assert!(
-            !second.notes[0].contains("[claude.selection]"),
-            "{second:?}"
-        );
-    }
-
-    #[test]
-    fn a_limit_continuation_considers_keys_and_a_terminal_turn_does_not() {
-        let dir = crate::testutil::TempDir::new("select-key-turns");
-        let cfg = keyed(&dir, &["a"]);
-        let usage = reported(vec![spent("a")]);
-        let views = all_at(&cfg, 10.0);
-        let pick = |turn: Turn| {
-            let read = Accounts {
-                keys: views.clone(),
-                flags: BTreeMap::new(),
-            };
-            pick_read(&cfg, &tun(), OPUS, &usage, &[], read, turn)
-                .0
-                .unwrap()
-        };
-
-        let one_shot = pick(Turn::OneShot);
-        took_key(&one_shot, "team");
-        let continuation = pick(Turn::Continuation);
-        took_key(&continuation, "team");
-        assert_eq!(continuation.keys, one_shot.keys);
-
-        let terminal = pick(Turn::Terminal);
-        assert_eq!(terminal.account.profile, "a");
-        assert_eq!(terminal.keys, KeyDecision::Ineligible);
-        let rows = key_rows(&cfg, &tun(), OPUS, &terminal, &views);
-        assert_eq!(
-            rows[0].why_not.as_deref(),
-            Some("keys are not eligible for this turn")
         );
     }
 
@@ -2941,7 +2796,10 @@ mod tests {
             )
         };
         let views = all_at(&cfg, 10.0);
-        let (choice, _) = pick_tuned(&cfg, &zulu(None), OPUS, &usage, &[], views.clone(), true);
+        let pick_a_spent = |t: &Tuning, model: &str, views: BTreeMap<String, BudgetView>| {
+            pick_read(&cfg, t, model, &usage, &[], spent_read(views, &["a"]), true)
+        };
+        let (choice, _) = pick_a_spent(&zulu(None), OPUS, views.clone());
         let choice = choice.unwrap();
         took_key(&choice, "zulu");
         let rows = key_rows(&cfg, &zulu(None), OPUS, &choice, &views);
@@ -2962,7 +2820,7 @@ mod tests {
         // Out of budget, the heavier key is passed over for name order.
         let mut low = views.clone();
         low.get_mut("zulu").unwrap().spent_usd = 410.0;
-        let (choice, _) = pick_tuned(&cfg, &zulu(None), OPUS, &usage, &[], low, true);
+        let (choice, _) = pick_a_spent(&zulu(None), OPUS, low);
         took_key(&choice.unwrap(), "alpha");
 
         // A rule takes zulu's weight back down for Opus only.
@@ -2971,12 +2829,12 @@ mod tests {
             priority: priority(Some(0.5), None),
         };
         let t = zulu(Some(vec![rule]));
-        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &usage, &[], views.clone(), true);
+        let (choice, _) = pick_a_spent(&t, OPUS, views.clone());
         let choice = choice.unwrap();
         took_key(&choice, "alpha");
         let rows = key_rows(&cfg, &t, OPUS, &choice, &views);
         assert_eq!((rows[2].weight, rows[2].weight_rule), (0.5, Some(0)));
-        let (choice, _) = pick_tuned(&cfg, &t, FABLE, &usage, &[], views.clone(), true);
+        let (choice, _) = pick_a_spent(&t, FABLE, views.clone());
         let choice = choice.unwrap();
         took_key(&choice, "zulu");
         let rows = key_rows(&cfg, &t, FABLE, &choice, &views);
@@ -2994,7 +2852,8 @@ mod tests {
                 ..AccountLayer::default()
             },
         );
-        let usage = reported(vec![spent("a")]);
+        // The Fable reserve (0.5 × 30) holds all 10 points of general left.
+        let usage = reported(vec![profile("a", 0.0, 90.0, Some(70.0))]);
         let (choice, calls) = pick_tuned(&cfg, &t, OPUS, &usage, &[], all_at(&cfg, 10.0), true);
         let choice = choice.unwrap();
         took_key(&choice, "team");
@@ -3064,7 +2923,7 @@ mod tests {
             now,
             usage,
             exclude,
-            Turn::OneShot,
+            Keys { eligible: true },
             &no_accounts,
         )
     }
@@ -3110,14 +2969,17 @@ mod tests {
             profile("spent", 0.0, 100.0, None),
         ]);
         let pick = |cfg: &ClaudeConfig, r: &UsageReport| {
-            choose_nk(
+            let read = read_of(BTreeMap::new(), &[("spent", &[limits::GENERAL])]);
+            pick_read(
                 cfg,
-                &empty_env(),
-                "claude-opus-5[1M]",
-                now(),
+                &tun(),
+                OPUS,
                 &UsageSource::Report(r.clone()),
                 &[],
+                read,
+                true,
             )
+            .0
             .unwrap()
         };
         let choice = pick(&cfg, &r);
@@ -3319,7 +3181,7 @@ mod tests {
     }
 
     /// `choose` with the default tuning, keys `eligible`, the given budget
-    /// views and no flag, and how often the account read ran.
+    /// views and no flags, and how often the account read ran.
     fn pick_with(
         cfg: &ClaudeConfig,
         model: &str,
@@ -3332,7 +3194,7 @@ mod tests {
             keys: views,
             flags: BTreeMap::new(),
         };
-        pick_read(cfg, &tun(), model, usage, exclude, read, turn_of(eligible))
+        pick_read(cfg, &tun(), model, usage, exclude, read, eligible)
     }
 
     fn pick_tuned(
@@ -3348,15 +3210,7 @@ mod tests {
             keys: views,
             flags: BTreeMap::new(),
         };
-        pick_read(cfg, tuning, model, usage, exclude, read, turn_of(eligible))
-    }
-
-    fn turn_of(eligible: bool) -> Turn {
-        if eligible {
-            Turn::OneShot
-        } else {
-            Turn::Terminal
-        }
+        pick_read(cfg, tuning, model, usage, exclude, read, eligible)
     }
 
     fn pick_read(
@@ -3366,7 +3220,7 @@ mod tests {
         usage: &UsageSource,
         exclude: &[&str],
         read: Accounts,
-        turn: Turn,
+        eligible: bool,
     ) -> (Result<Choice>, usize) {
         let calls = std::cell::Cell::new(0);
         let accounts = || {
@@ -3381,7 +3235,7 @@ mod tests {
             now(),
             usage,
             &names(exclude),
-            turn,
+            Keys { eligible },
             &accounts,
         );
         (choice, calls.get())
@@ -3407,9 +3261,31 @@ mod tests {
         UsageSource::Report(report(profiles))
     }
 
-    /// A profile whose general bucket is spent: usable, score zero.
+    /// A profile whose general window reads 100 % and whose Fable window
+    /// reads 0 %. The reading alone leaves it 0.1 points, which the Fable
+    /// reserve holds from non-Fable work; a test whose premise is a spent
+    /// bucket flags it too, through [`spent_read`] or [`pick_spent`].
     fn spent(name: &str) -> ProfileUsage {
         profile(name, 0.0, 100.0, Some(0.0))
+    }
+
+    /// An account read with `views` and a `general` flag on each of `spent`.
+    fn spent_read(views: BTreeMap<String, BudgetView>, spent: &[&str]) -> Accounts {
+        let flags: Vec<(&str, &[&str])> =
+            spent.iter().map(|p| (*p, &[limits::GENERAL][..])).collect();
+        read_of(views, &flags)
+    }
+
+    /// [`pick`] with each of `spent` flagged `general`.
+    fn pick_spent(
+        cfg: &ClaudeConfig,
+        model: &str,
+        usage: UsageSource,
+        exclude: &[&str],
+        spent: &[&str],
+    ) -> (Result<Choice>, usize) {
+        let read = spent_read(all_at(cfg, 10.0), spent);
+        pick_read(cfg, &tun(), model, &usage, exclude, read, true)
     }
 
     fn fresh(name: &str) -> ProfileUsage {
@@ -3442,22 +3318,27 @@ mod tests {
         std::fs::remove_file(dir.path().join("nocred.token")).unwrap();
         let usage = || reported(vec![spent("a"), spent("b"), fresh("nocred")]);
 
-        // Every usable profile zero-scored; a credential-less one is no
+        // Every credentialed profile flagged; a credential-less one is no
         // statement either way.
-        let (choice, calls) = pick(&cfg, OPUS, usage(), &[]);
+        let (choice, calls) = pick_spent(&cfg, OPUS, usage(), &[], &["a", "b"]);
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(calls, 1);
+        let out = format!(
+            "general exhausted until {} (flagged {})",
+            now() + SignedDuration::from_hours(24),
+            now() - SignedDuration::from_hours(1)
+        );
         assert_eq!(
             choice.key_notes,
             vec![format!(
-                "no profile can take {OPUS} (a: weekly score is zero; b: weekly score is zero); \
+                "no profile can take {OPUS} (a: {out}; b: {out}); \
                  using API key team: $10.00 of $420.00 spent this month"
             )]
         );
 
-        // One excluded, the other zero-scored.
-        let (choice, _) = pick(&cfg, OPUS, usage(), &["a"]);
+        // One excluded, the other flagged.
+        let (choice, _) = pick_spent(&cfg, OPUS, usage(), &["a"], &["b"]);
         took_key(&choice.unwrap(), "team");
 
         // The only profile excluded: no usage report is needed.
@@ -3476,12 +3357,13 @@ mod tests {
         // A spend read from this host alone says so.
         let mut local = all_at(&cfg, 10.0);
         local.get_mut("team").unwrap().remote = false;
-        let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], local, true);
+        let read = spent_read(local, &["a", "b"]);
+        let (choice, _) = pick_read(&cfg, &tun(), OPUS, &usage(), &[], read, true);
         assert!(choice.unwrap().key_notes[0].ends_with("(spend: this host only)"));
 
         // A model that does not draw on a missing Fable window ignores it.
         let usage = reported(vec![spent("a"), profile("b", 0.0, 100.0, None)]);
-        let (choice, _) = pick(&cfg, OPUS, usage, &[]);
+        let (choice, _) = pick_spent(&cfg, OPUS, usage, &[], &["a", "b"]);
         took_key(&choice.unwrap(), "team");
     }
 
@@ -3538,7 +3420,7 @@ mod tests {
         for (b, model, out) in cases {
             let mut profiles = vec![spent("a")];
             profiles.extend(b.clone());
-            let (choice, calls) = pick(&cfg, model, reported(profiles), &[]);
+            let (choice, calls) = pick_spent(&cfg, model, reported(profiles), &[], &["a"]);
             let choice = choice.unwrap();
             took_key(&choice, "team");
             assert_eq!(calls, 1, "{out:?}");
@@ -3571,7 +3453,7 @@ mod tests {
         let cfg = keyed(&dir, &["a", "b"]);
         let offline = UsageSource::Report(UsageReport {
             daemon_status: Some("offline".into()),
-            ..report(vec![spent("a"), spent("b")])
+            ..report(vec![fresh("a"), fresh("b")])
         });
         for usage in [UsageSource::Unavailable("refused".into()), offline] {
             let (choice, calls) = pick(&cfg, OPUS, usage, &[]);
@@ -3703,6 +3585,110 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_at_100_is_not_spent_until_a_flag_says_so() {
+        let dir = crate::testutil::TempDir::new("select-reading-cap");
+        let cfg = keyed(&dir, &["a"]);
+        let pick = |model: &str, a: ProfileUsage, flags: &[(&str, &[&str])]| {
+            let read = read_of(all_at(&cfg, 10.0), flags);
+            pick_read(&cfg, &tun(), model, &reported(vec![a]), &[], read, true)
+                .0
+                .unwrap()
+        };
+
+        // Unflagged, a general window read at 100 % counts 0.1 points left
+        // over its 100 hours, and the profile wins over the key.
+        let c = pick(OPUS, profile("a", 0.0, 100.0, None), &[]);
+        assert_eq!(c.account.profile, "a");
+        assert_eq!(c.stage, Some(Stage::Quota));
+        let a = row(&c, "a");
+        assert!(a.usable);
+        assert_eq!(a.general.unwrap().util, READING_CEILING_PCT);
+        assert!(
+            (a.score - (100.0 - READING_CEILING_PCT) / 100.0).abs() < 1e-12,
+            "{a:?}"
+        );
+
+        // Above 99.9 counts as 99.9 too.
+        let c = pick(OPUS, profile("a", 0.0, 100.5, None), &[]);
+        assert_eq!(c.account.profile, "a");
+        assert_eq!(row(&c, "a").general.unwrap().util, READING_CEILING_PCT);
+
+        // A `general` flag takes it out, and the key takes the turn.
+        let c = pick(
+            OPUS,
+            profile("a", 0.0, 100.0, None),
+            &[("a", &[limits::GENERAL])],
+        );
+        took_key(&c, "team");
+        let a = row(&c, "a");
+        assert!(!a.usable);
+        assert_eq!(a.out, Some(Out::WeeklyExhausted));
+        assert!(a
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("general exhausted until"));
+
+        // A Fable bucket read at 100 % scores a Fable turn at its 0.1 left.
+        let c = pick(FABLE, profile("a", 0.0, 10.0, Some(100.0)), &[]);
+        assert_eq!(c.account.profile, "a");
+        let a = row(&c, "a");
+        assert_eq!(a.fable.unwrap().util, READING_CEILING_PCT);
+        assert!(
+            (a.score - (100.0 - READING_CEILING_PCT) / 100.0).abs() < 1e-12,
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn spent_weekly_names_the_bucket_a_reading_at_the_cap_shows_spent() {
+        let sel = SelectionConfig::default();
+        // General at `g` resetting in 100 h, Fable at `f` resetting in 50 h.
+        let usage = |g: f64, f: f64| ProfileUsage {
+            windows: vec![
+                window(FIVE_HOUR, 100.0, 3),
+                window("seven_day", g, 100),
+                window("7-day_fable", f, 50),
+            ],
+            ..profile("a", 0.0, g, None)
+        };
+        let spent = |u: &ProfileUsage, bucket: &str| spent_weekly(&sel, u, bucket, now());
+        let general = Ok(Some((limits::GENERAL, at(100).unwrap())));
+        let fable = Ok(Some((limits::FABLE, at(50).unwrap())));
+
+        assert_eq!(spent(&usage(100.0, 0.0), limits::GENERAL), general);
+        assert_eq!(spent(&usage(99.9, 0.0), limits::GENERAL), general);
+        assert_eq!(spent(&usage(99.8, 0.0), limits::GENERAL), Ok(None));
+
+        // A window with no reset, or one already past, gives no `until`.
+        for resets_at in [None, at(-1)] {
+            let mut u = usage(100.0, 0.0);
+            u.windows[1].resets_at = resets_at;
+            assert_eq!(spent(&u, limits::GENERAL), Ok(None), "{resets_at:?}");
+        }
+
+        // A Fable refusal: the Fable window first, then the general one.
+        assert_eq!(spent(&usage(10.0, 100.0), limits::FABLE), fable);
+        assert_eq!(spent(&usage(100.0, 50.0), limits::FABLE), general);
+        assert_eq!(spent(&usage(99.0, 99.0), limits::FABLE), Ok(None));
+        // A general refusal does not look at the Fable window.
+        assert_eq!(spent(&usage(10.0, 100.0), limits::GENERAL), Ok(None));
+
+        // A 5-hour refusal never flags from a reading.
+        assert_eq!(spent(&usage(100.0, 100.0), limits::FIVE_HOUR), Ok(None));
+
+        // A reading that selection would not score gives selection's reason.
+        let carried = ProfileUsage {
+            stale_reason: Some("rate limited".into()),
+            ..usage(100.0, 0.0)
+        };
+        assert_eq!(
+            spent(&carried, limits::GENERAL),
+            Err("the reading is carried forward (rate limited)".to_string())
+        );
+    }
+
+    #[test]
     fn keys_are_tried_in_name_order_on_one_budget_read() {
         let dir = crate::testutil::TempDir::new("select-key-order");
         let mut cfg = keyed(&dir, &["a"]);
@@ -3772,15 +3758,8 @@ mod tests {
         flags: &[(&str, &[&str])],
         eligible: bool,
     ) -> (Choice, usize) {
-        let (choice, calls) = pick_read(
-            cfg,
-            &tun(),
-            model,
-            &usage,
-            &[],
-            read_of(views, flags),
-            turn_of(eligible),
-        );
+        let read = read_of(views, flags);
+        let (choice, calls) = pick_read(cfg, &tun(), model, &usage, &[], read, eligible);
         (choice.unwrap(), calls)
     }
 
@@ -4105,21 +4084,34 @@ mod tests {
         assert_eq!(calls, 1);
 
         // Only when nothing scores without the reserve either is the key
-        // taken, and the table is the unreserved one.
-        let (choice, _) = pick(&cfg, OPUS, reported(vec![spent("a"), spent("b")]), &[]);
+        // taken, and the table is the unreserved one. Here the interactive
+        // reserve holds the 5 points each has left.
+        let mut both_held = cfg.clone();
+        both_held.selection.interactive_reserve_profiles = names(&["a", "b"]);
+        let usage = reported(vec![
+            profile("a", 0.0, 95.0, Some(10.0)),
+            profile("b", 0.0, 95.0, Some(10.0)),
+        ]);
+        let (choice, _) = pick(&both_held, OPUS, usage, &[]);
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
         assert!(choice.scored.iter().all(without_reserve));
-        assert!(choice.key_notes[0].contains("(a: weekly score is zero; b: weekly score is zero)"));
+        assert!(
+            choice.key_notes[0].contains(&format!(
+                "(a: {HELD_FOR_INTERACTIVE}; b: {HELD_FOR_INTERACTIVE})"
+            )),
+            "{choice:?}"
+        );
 
         // With no key that may be spent the last resort takes the first.
-        let (choice, _) = pick_with(
+        let (choice, _) = pick_read(
             &cfg,
+            &tun(),
             OPUS,
             &reported(vec![spent("a"), spent("b")]),
             &[],
-            all_at(&cfg, 410.0),
+            spent_read(all_at(&cfg, 410.0), &["a", "b"]),
             true,
         );
         let choice = choice.unwrap();
@@ -4160,22 +4152,29 @@ mod tests {
         };
 
         // Fable work: the reserve does not apply, so the key follows quota.
-        for usage in [
-            vec![held("a"), held("b")],
-            vec![profile("a", 0.0, 10.0, Some(100.0)), fresh("b")],
-            vec![profile("a", 0.0, 10.0, Some(100.0))],
+        let fable_spent: &[(&str, &[&str])] = &[("a", &[limits::FABLE])];
+        let pick_fable = |cfg: &ClaudeConfig, usage: Vec<ProfileUsage>, flags| {
+            let read = read_of(all_at(cfg, 10.0), flags);
+            pick_read(cfg, &tun(), FABLE, &reported(usage), &[], read, true).0
+        };
+        for (usage, flags) in [
+            (vec![held("a"), held("b")], &[][..]),
+            (
+                vec![profile("a", 0.0, 10.0, Some(100.0)), fresh("b")],
+                fable_spent,
+            ),
+            (vec![profile("a", 0.0, 10.0, Some(100.0))], fable_spent),
         ] {
-            let (d, _) = pick(&default, FABLE, reported(usage.clone()), &[]);
-            let (l, _) = pick(&legacy, FABLE, reported(usage), &[]);
+            let d = pick_fable(&default, usage.clone(), flags);
+            let l = pick_fable(&legacy, usage, flags);
             same(&d.unwrap(), &l.unwrap());
         }
         let (d, _) = pick(&default, FABLE, reported(vec![held("a"), held("b")]), &[]);
         assert_eq!(d.unwrap().stage, Some(Stage::Quota));
-        let (d, _) = pick(
+        let d = pick_fable(
             &default,
-            FABLE,
-            reported(vec![profile("a", 0.0, 10.0, Some(100.0))]),
-            &[],
+            vec![profile("a", 0.0, 10.0, Some(100.0))],
+            fable_spent,
         );
         assert_eq!(d.unwrap().stage, Some(Stage::ApiKey));
 
@@ -4205,15 +4204,24 @@ mod tests {
             profile("nofable", 0.0, 100.0, None),
             profile("partial", 0.0, 40.0, Some(10.0)),
         ]);
-        let scored = score_all(&sel, &tun(), &all, &r, OPUS, now());
+        let flags = spent_read(BTreeMap::new(), &["spent", "nofable"]).flags;
+        let score = |model| {
+            let holds = interactive_holds(&sel, Some(&r), &flags, &all, now());
+            let pass = Holds {
+                fable: true,
+                interactive: true,
+            };
+            score_flagged(&sel, &tun(), &all, &r, model, now(), &flags, pass, &holds)
+        };
+        let scored = score(OPUS);
         let held: Vec<bool> = scored.iter().map(|s| s.held == Some(Hold::Fable)).collect();
         assert_eq!(held, [true, false, false, false]);
         assert_eq!(profile_state(&scored[0]), HELD_FOR_FABLE);
-        assert_eq!(profile_state(&scored[1]), "weekly score is zero");
-        assert_eq!(profile_state(&scored[2]), "weekly score is zero");
+        for flagged in &scored[1..3] {
+            assert_eq!(flagged.out, Some(Out::WeeklyExhausted), "{flagged:?}");
+        }
         // Fable work holds nothing back.
-        let scored = score_all(&sel, &tun(), &all, &r, FABLE, now());
-        assert!(scored.iter().all(|s| s.held.is_none()));
+        assert!(score(FABLE).iter().all(|s| s.held.is_none()));
     }
 
     /// A snapshot with a 5-hour window and a general window `util_g` spent,
@@ -4327,7 +4335,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fresh_readable_unflagged_candidate_below_100_holds() {
+    fn only_a_fresh_readable_unflagged_candidate_holds() {
         let sel = reserving(&["x", "b"]);
         let runner_up = || general_at("b", 0.0, 50);
         let not_a_holder = |x: ProfileUsage, candidates: &[&str]| {
@@ -4363,7 +4371,16 @@ mod tests {
             },
             &["x", "b"],
         );
-        not_a_holder(general_at("x", 100.0, 150), &["x", "b"]);
+        // A bucket read at 100 % holds the 0.1 points it counts as left.
+        let holds = holds_of(
+            &sel,
+            vec![general_at("x", 100.0, 150), runner_up()],
+            &["x", "b"],
+        );
+        assert_eq!(holds.len(), 2, "{holds:?}");
+        assert_eq!((holds[0].0.as_str(), holds[0].2), ("x", 150.0));
+        assert!((holds[0].1 - 0.1).abs() < 1e-9, "{holds:?}");
+        assert!((holds[1].1 - 14.9).abs() < 1e-9, "{holds:?}");
         // Excluded or without a credential: not a candidate of the selection.
         not_a_holder(x(), &["b"]);
 
@@ -4547,11 +4564,16 @@ mod tests {
             held(OPUS, profile("a", 0.0, 60.0, Some(10.0)), 10.0),
             Some(Hold::Fable)
         );
-        // A spent general bucket, or a Fable model with its Fable bucket spent.
-        assert_eq!(held(OPUS, profile("a", 0.0, 100.0, Some(10.0)), 10.0), None);
+        // A general bucket read at 100 %, or a Fable model with its Fable
+        // bucket read at 100 %: either still counts 0.1 points left, so
+        // releasing the hold helps.
+        assert_eq!(
+            held(OPUS, profile("a", 0.0, 100.0, Some(10.0)), 10.0),
+            Some(Hold::Interactive)
+        );
         assert_eq!(
             held(FABLE, profile("a", 0.0, 90.0, Some(100.0)), 10.0),
-            None
+            Some(Hold::Interactive)
         );
 
         let s = score_one(
@@ -4595,8 +4617,8 @@ mod tests {
             15.0,
         );
         assert!((s.score - 0.5).abs() < 1e-9, "{s:?}");
-        // The hold released, and a non-holder with a spent general bucket: as
-        // without the reserve.
+        // The hold released, and a non-holder with a general bucket read at
+        // 100 %: as without the reserve.
         for util_g in [90.0, 100.0] {
             let s = score_one(
                 &sel,
@@ -4635,7 +4657,8 @@ mod tests {
     fn a_key_in_budget_is_taken_before_the_interactive_reserve() {
         let dir = crate::testutil::TempDir::new("select-interactive-key");
         let cfg = reserved(&dir, &["a", "h"]);
-        let (choice, _) = pick(&cfg, OPUS, reported(vec![spent("a"), holder()]), &[]);
+        let usage = reported(vec![spent("a"), holder()]);
+        let (choice, _) = pick_spent(&cfg, OPUS, usage, &[], &["a"]);
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
@@ -4644,9 +4667,15 @@ mod tests {
             [("h".to_string(), 10.0, 100.0)]
         );
         assert!(
-            choice.key_notes[0].contains(
-                "(a: weekly score is zero; h: general quota is held for interactive sessions)"
-            ),
+            choice.key_notes[0].contains(&format!(
+                "(a: general exhausted until {}",
+                now() + SignedDuration::from_hours(24)
+            )),
+            "{:?}",
+            choice.key_notes
+        );
+        assert!(
+            choice.key_notes[0].contains("; h: general quota is held for interactive sessions)"),
             "{:?}",
             choice.key_notes
         );
@@ -4670,7 +4699,16 @@ mod tests {
             assert_eq!(choice.stage_note().as_deref(), Some(INTERACTIVE_NOTE));
         };
 
-        let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], all_at(&cfg, 410.0), true);
+        let read = |views| spent_read(views, &["a"]);
+        let (choice, _) = pick_read(
+            &cfg,
+            &tun(),
+            OPUS,
+            &usage(),
+            &[],
+            read(all_at(&cfg, 410.0)),
+            true,
+        );
         let choice = choice.unwrap();
         check(&choice);
         assert!(matches!(
@@ -4679,14 +4717,22 @@ mod tests {
         ));
 
         // A launch: keys not eligible.
-        let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], all_at(&cfg, 10.0), false);
+        let (choice, _) = pick_read(
+            &cfg,
+            &tun(),
+            OPUS,
+            &usage(),
+            &[],
+            read(all_at(&cfg, 10.0)),
+            false,
+        );
         let choice = choice.unwrap();
         check(&choice);
         assert_eq!(choice.keys, KeyDecision::Ineligible);
 
         let mut bare = claude_config(dir.path(), &["a", "h"]);
         bare.selection.interactive_reserve_profiles = names(&["h"]);
-        let (choice, _) = pick(&bare, OPUS, usage(), &[]);
+        let (choice, _) = pick_spent(&bare, OPUS, usage(), &[], &["a"]);
         let choice = choice.unwrap();
         check(&choice);
         assert_eq!(choice.keys, KeyDecision::Ineligible);
@@ -4700,7 +4746,8 @@ mod tests {
         // 45-point Fable hold.
         let usage = || reported(vec![spent("a"), profile("h", 0.0, 90.0, Some(10.0))]);
         for eligible in [true, false] {
-            let (choice, _) = pick_with(&cfg, OPUS, &usage(), &[], all_at(&cfg, 410.0), eligible);
+            let read = spent_read(all_at(&cfg, 410.0), &["a"]);
+            let (choice, _) = pick_read(&cfg, &tun(), OPUS, &usage(), &[], read, eligible);
             let choice = choice.unwrap();
             assert_eq!(choice.account.profile, "h", "{choice:?}");
             assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
@@ -4763,19 +4810,14 @@ mod tests {
         let (choice, _) = pick(&cfg, OPUS, reported(vec![held("a"), holder()]), &[]);
         assert_eq!(choice.unwrap().stage, Some(Stage::FableReserve));
 
-        let (choice, _) = pick(&cfg, OPUS, reported(vec![spent("a"), holder()]), &[]);
+        let usage = reported(vec![spent("a"), holder()]);
+        let (choice, _) = pick_spent(&cfg, OPUS, usage.clone(), &[], &["a"]);
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
 
-        let (choice, _) = pick_with(
-            &cfg,
-            OPUS,
-            &reported(vec![spent("a"), holder()]),
-            &[],
-            all_at(&cfg, 410.0),
-            true,
-        );
+        let read = spent_read(all_at(&cfg, 410.0), &["a"]);
+        let (choice, _) = pick_read(&cfg, &tun(), OPUS, &usage, &[], read, true);
         let choice = choice.unwrap();
         assert_eq!(choice.account.profile, "h");
         assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
@@ -4786,18 +4828,13 @@ mod tests {
         let dir = crate::testutil::TempDir::new("select-interactive-fable");
         let cfg = reserved(&dir, &["a", "h"]);
         let fable_holder = || profile("h", 0.0, 90.0, Some(10.0));
-        let (choice, _) = pick(&cfg, FABLE, reported(vec![spent("a"), fable_holder()]), &[]);
+        let usage = reported(vec![spent("a"), fable_holder()]);
+        let (choice, _) = pick_spent(&cfg, FABLE, usage.clone(), &[], &["a"]);
         let choice = choice.unwrap();
         took_key(&choice, "team");
 
-        let (choice, _) = pick_with(
-            &cfg,
-            FABLE,
-            &reported(vec![spent("a"), fable_holder()]),
-            &[],
-            all_at(&cfg, 410.0),
-            true,
-        );
+        let read = spent_read(all_at(&cfg, 410.0), &["a"]);
+        let (choice, _) = pick_read(&cfg, &tun(), FABLE, &usage, &[], read, true);
         let choice = choice.unwrap();
         assert_eq!(choice.account.profile, "h");
         assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
@@ -4812,11 +4849,14 @@ mod tests {
                 profile("h", 0.0, 90.0, Some(10.0)),
             ])
         };
-        let (choice, _) = pick(&zero, FABLE, usage(), &[]);
+        let fable_spent = |views| read_of(views, &[("a", &[limits::FABLE])]);
+        let read = fable_spent(all_at(&zero, 10.0));
+        let (choice, _) = pick_read(&zero, &tun(), FABLE, &usage(), &[], read, true);
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
-        let (choice, _) = pick_with(&zero, FABLE, &usage(), &[], all_at(&zero, 410.0), true);
+        let read = fable_spent(all_at(&zero, 410.0));
+        let (choice, _) = pick_read(&zero, &tun(), FABLE, &usage(), &[], read, true);
         let choice = choice.unwrap();
         assert_eq!(choice.account.profile, "h");
         assert_eq!(choice.stage, Some(Stage::InteractiveReserve));
@@ -4826,12 +4866,13 @@ mod tests {
     fn with_every_candidate_spent_the_last_resort_still_takes_the_turn() {
         let dir = crate::testutil::TempDir::new("select-interactive-spent");
         let cfg = reserved(&dir, &["a", "h"]);
-        let (choice, _) = pick_with(
+        let (choice, _) = pick_read(
             &cfg,
+            &tun(),
             OPUS,
             &reported(vec![spent("a"), spent("h")]),
             &[],
-            all_at(&cfg, 410.0),
+            spent_read(all_at(&cfg, 410.0), &["a", "h"]),
             true,
         );
         let choice = choice.unwrap();
@@ -5014,13 +5055,13 @@ mod tests {
 
         // Broker unreadable: passed over here, a profile with quota takes it.
         let usage = reported(vec![spent("a"), fresh("b")]);
-        let (choice, _) = pick_tuned(
+        let (choice, _) = pick_read(
             &cfg,
             &t,
             FABLE,
             &usage,
             &[],
-            views_of(&[("team", unread.clone())]),
+            spent_read(views_of(&[("team", unread.clone())]), &["a"]),
             true,
         );
         assert_eq!(choice.unwrap().account.profile, "b");
@@ -5037,13 +5078,13 @@ mod tests {
         );
         // ... and the api-key stage still takes it when no profile can.
         let dry = reported(vec![spent("a"), spent("b")]);
-        let (choice, _) = pick_tuned(
+        let (choice, _) = pick_read(
             &cfg,
             &t,
             FABLE,
             &dry,
             &[],
-            views_of(&[("team", unread)]),
+            spent_read(views_of(&[("team", unread)]), &["a", "b"]),
             true,
         );
         let choice = choice.unwrap();
@@ -5128,13 +5169,16 @@ mod tests {
         let t = ahead("team", &["*fable*"]);
         let dry = reported(vec![spent("a")]);
         let over = views_of(&[("team", paced_view(150.0, 100.0))]);
+        let pick_dry = |t: &Tuning, model: &str, views: BTreeMap<String, BudgetView>| {
+            pick_read(&cfg, t, model, &dry, &[], spent_read(views, &["a"]), true)
+        };
 
-        let (choice, _) = pick_tuned(&cfg, &t, FABLE, &dry, &[], over.clone(), true);
+        let (choice, _) = pick_dry(&t, FABLE, over.clone());
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
 
-        let (choice, _) = pick_tuned(&cfg, &t, OPUS, &dry, &[], over.clone(), true);
+        let (choice, _) = pick_dry(&t, OPUS, over.clone());
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
@@ -5142,15 +5186,7 @@ mod tests {
         // The budget is the only limit.
         let broke = paced_view(400.0, 100.0);
         assert!(!broke.in_budget());
-        let (choice, _) = pick_tuned(
-            &cfg,
-            &t,
-            OPUS,
-            &dry,
-            &[],
-            views_of(&[("team", broke.clone())]),
-            true,
-        );
+        let (choice, _) = pick_dry(&t, OPUS, views_of(&[("team", broke.clone())]));
         let choice = choice.unwrap();
         assert_eq!(choice.account.profile, "a");
         assert_eq!(
@@ -5166,21 +5202,13 @@ mod tests {
             broker_unreadable: true,
             ..paced_view(50.0, 100.0)
         };
-        let (choice, _) = pick_tuned(
-            &cfg,
-            &t,
-            OPUS,
-            &dry,
-            &[],
-            views_of(&[("team", unread)]),
-            true,
-        );
+        let (choice, _) = pick_dry(&t, OPUS, views_of(&[("team", unread)]));
         let choice = choice.unwrap();
         took_key(&choice, "team");
         assert_eq!(choice.stage, Some(Stage::ApiKey));
 
         // A key with no ahead_models is not paced either.
-        let (choice, _) = pick_tuned(&cfg, &tun(), OPUS, &dry, &[], over, true);
+        let (choice, _) = pick_dry(&tun(), OPUS, over);
         took_key(&choice.unwrap(), "team");
     }
 

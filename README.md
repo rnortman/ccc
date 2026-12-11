@@ -545,6 +545,12 @@ winner  = the first stage with a member; within a profile stage, lowest tier,
           then highest score, then earliest in profiles
 ```
 
+A published utilization above 99.9 % counts as 99.9 % in every `util_x`
+above: the usage endpoint rounds, and a 100 % reading can come before the
+refusal. A bucket is taken out only by the exhausted flag a refusal raises
+(see "Usage limits"), so an account read at 100 % keeps a 0.1-point remainder
+until a turn on it is refused.
+
 `hold_i` is 0 for a profile holding no interactive reserve, and for every
 profile while the feature is off; the last line is the bar, which zeroes a
 holder whose whole general remainder is held, for every model and whatever
@@ -580,8 +586,8 @@ has general quota beyond the Fable reserve; <profile> spends into it`. The
 stays held through it, and is spent only in the `interactive-reserve` stage,
 which always comes after every stage in `stage_order` and may not be named in
 it (see "Interactive reserve"). A row
-the reserve alone zeroed says `general quota is held for Fable` where another
-zero row says `weekly score is zero`; `ccc which --json` names the stage that
+the reserve alone zeroed says `general quota is held for Fable`;
+`ccc which --json` names the stage that
 supplied the account in its top-level `stage` (`api-key-paced`, `quota`,
 `api-key`, `fable-reserve`, `interactive-reserve`, or `null` when none did and
 the last resort below chose).
@@ -612,10 +618,7 @@ Each knob resolves on its own: the first `by_model` rule whose `models` glob
 matches the resolved model (case-insensitive, the same string `fable_models`
 sees), if that rule sets the knob; else the profile table; else the default.
 The weekly-reset override's default is `[claude.selection]
-weekly_reset_earlier_h` when set, else none. It is not applied to a `ccc
-launch`, nor to the continuation of a usage-limited turn (see "Usage
-limits"). Neither is continued if it hits a limit, and their selection uses
-only the per-profile and rule overrides. A
+weekly_reset_earlier_h` when set, else none, for every selection. A
 profile opts out of it with its own `weekly_reset_earlier_h = 0`, which moves
 nothing; a profile's `weekly_reset_at` likewise replaces it, also in a week
 where that time is not applied.
@@ -666,18 +669,19 @@ reserve everywhere. The cost:
   refused and continued once on another account (see "Usage limits"), each
   resuming its session there. The refusal normally flags the bucket
   exhausted, after which selection skips the account. The continuation is
-  chosen without the reset default, so another account in its last two
-  hours does not draw it. The floor still applies to it, as it does to a
-  launch. In an account's last hour, a small remainder can win a
-  continuation. A continuation refused there is not continued again and
-  ends in exit 4.
-- `ccc launch` does not use the reset default, but the floor does reach it,
-  on every installation and whether or not the reset default is set: in an
-  account's last hour a small remainder can win a launch. A launch that hits
-  a limit is not continued and raises no flag, and until the usage snapshot
-  reads 100, `ccc launch --resume <id>` scores the account the same way and
-  can be drawn back to it; relaunch with `ccc launch --resume <id> --profile
-  <other>`.
+  chosen like any one-shot turn, so another draining account can take it. A
+  continuation refused there is not continued again: it ends in exit 4, and
+  whatever started the turn resumes it.
+- `ccc launch` uses the reset default and the floor like every selection: in
+  an account's last hours a small remainder can win a launch. A launch that
+  hits a limit is not continued and raises no flag. A 100 % reading counts
+  as 0.1 points left (see the scoring above), so in its last
+  `weekly_reset_earlier_h` hours a drained account outscores any account
+  with an ordinary remainder: it takes the launches there, and every `ccc
+  launch --resume <id>` is drawn back to it. If the account is truly spent,
+  each of those launches meets Claude Code's limit message at once. This
+  lasts until a one-shot turn's refusal flags the account or it resets.
+  Relaunch with `--profile <other>`.
 
 Neither knob can turn a zero score positive or a positive one zero,
 so they reorder candidates within a tier and never move one across tiers,
@@ -687,8 +691,7 @@ order has no scores and ignores them. `ccc which` notes each knob that did
 something on the candidate's row (`weight 1.5`, `general reset moved 36 h
 earlier, to <time>`, `weekly_reset_at <time> not applied to the Fable bucket:
 …`, each with ` (by_model rule <n>)` when a rule set it, or ` ([claude.selection]
-weekly_reset_earlier_h)` when the global default did; `ccc which` previews a
-one-shot turn, so it shows that default applied), and its `--json`
+weekly_reset_earlier_h)` when the global default did), and its `--json`
 adds each candidate's `weight` and effective resets `resets_g`/`resets_f`.
 `--profile` bypasses selection, and with it the knobs. The knobs do not
 change which account holds the interactive reserve: the weekly-reset override
@@ -715,8 +718,8 @@ moves points, not equal amounts of work.
 
 **Who holds it.** At each selection, a listed profile is a possible holder
 when it is a candidate (credentialed, not set aside after a usage limit), its
-reading has auth `ok` and is neither stale nor carried forward, it publishes a
-general window below 100 %, and it has no `general` exhausted flag. Its
+reading has auth `ok` and is neither stale nor carried forward, and it has no
+`general` exhausted flag. Its
 5-hour window and its Fable bucket play no part, so the holds are the same for
 every model. The holders are ordered by the general bucket's real reset,
 farthest first — the published reset, before any weekly-reset override, or
@@ -849,9 +852,7 @@ record of a failed turn shows `terminal_reason`, `api_error_status`,
 A limited turn is continued once on another account: `ccc` sets the limited profile aside,
 selects again, and when another profile wins outright it resumes the session
 there with the prompt `Your previous turn was cut off by a usage limit on
-another account. Continue from where you stopped.` That selection leaves out
-the `[claude.selection] weekly_reset_earlier_h` default (see "Priority
-knobs"), since the continuation is not continued again. That turn's result and
+another account. Continue from where you stopped.` That turn's result and
 trailer — its profile — are the invocation's, and stderr names the hand-off
 (`ccc: <profile> hit a usage limit: <message>; continuing session <id> on
 <other>`). There is no retry when `--profile` was given, when no other profile
@@ -868,7 +869,8 @@ exit 1.
 **Exhausted flags.** A limited turn on a profile — run, resume, continuation
 or `--profile` alike — raises an **exhausted flag** on one of the account's
 three quotas, its **buckets**, when the refusal gave a reset time in the
-future:
+future, or, without one, when the usage reading shows the bucket's weekly
+window spent (below):
 
 | Limit type | Fable model | other model |
 |---|---|---|
@@ -878,9 +880,26 @@ future:
 
 The flag records the time, the invocation id, the message, the reset time as
 `until` and the limit type, and expires at `until` by itself. A refusal with
-no future reset time, or one recognised only by its message, is handed off
-but flags nothing, with `<profile> was not flagged exhausted: the limit
-carried no reset time` among the warnings. Selection treats a profile flagged
+no future reset time, or one recognised only by its message, is handed off,
+and `ccc` reads usage once:
+
+- If the bucket's weekly window reads 99.9 % or more and publishes a reset
+  still ahead, that bucket is flagged until that reset, with `<profile> was
+  flagged <bucket> exhausted until <until>: the limit carried no reset time
+  and its <bucket> window reads at least 99.9 %` among the warnings.
+- A refusal on a Fable model whose Fable window is not at that level flags
+  `general` when the general window is.
+- Otherwise — the window below 99.9 %, no reset published, or no usable
+  reading — nothing is flagged, with `<profile> was not flagged exhausted:
+  the limit carried no reset time` among the warnings. When there was no
+  usable reading — the broker could not be read, the usage daemon reports
+  itself offline, it publishes no snapshot for the profile, or the snapshot
+  is one selection would not score (login not ok, carried forward, or older
+  than `stale_grace_s`) — `<profile> had no usable usage reading to check
+  its weekly window: <reason>` follows it.
+- A 5-hour limit with no reset time never flags from a reading.
+
+Selection treats a profile flagged
 for a bucket the model draws on as unusable — `five_hour` and `general` for
 every model, `fable` for Fable models — with the reason `<bucket> exhausted
 until <until> (flagged <at>)`, ahead of anything its usage snapshot says and
@@ -1008,7 +1027,7 @@ general remainder is all held for interactive sessions cannot take it either
 `stage_order` the key is tried before that reserve is spent (see
 "Interactive reserve"). Being set
 aside after a usage limit, having no credential, an exhausted flag for a
-bucket the model draws on, a spent weekly bucket, the 5-hour floor, and a
+bucket the model draws on, the 5-hour floor, and a
 stale, carried-forward or missing reading all mean a profile cannot take it.
 The one exception is when the usage data is unavailable entirely (broker
 unreachable, daemon offline) and some profile has no exhausted flag for the

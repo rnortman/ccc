@@ -65,13 +65,18 @@ const DISABLE_VARS: [&str; 2] = [
 /// overwriting the inherited value, so its traffic is labelled as ccc's.
 /// Every interactive child has the variable removed, so Claude Code labels
 /// it `cli` itself rather than inheriting `sdk-cli` from a `-p` parent.
+/// A one-shot child on an API key account has it removed, like an
+/// interactive one: with the label set Claude Code does not use the key
+/// (observed by the owner, 2026-12-10).
 const ENTRYPOINT_VAR: &str = "CLAUDE_CODE_ENTRYPOINT";
 const ENTRYPOINT: &str = "ccc";
 /// Set to `1` in every one-shot child (semantics checked against Claude Code
 /// 2.1.337): under `-p` with a non-default [`ENTRYPOINT_VAR`] label Claude
 /// Code makes an extra background request to generate a session title,
-/// which this skips. Interactive children keep it, since it also turns off
-/// the terminal title and session-picker title a human reads.
+/// which this skips. That request happens only under the [`ENTRYPOINT`]
+/// label; on an API key turn, which has the label removed, the variable is
+/// harmless. Interactive children keep it, since it also turns off the
+/// terminal title and session-picker title a human reads.
 const TERMINAL_TITLE_VAR: &str = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
 
 /// The native field `parse` writes with the process's cost in USD: the sum
@@ -450,11 +455,14 @@ fn build(r: &Resolved, c: &Common, d: &ClaudeDriver) -> Result<Invocation> {
         None => env_remove.push(PROMPT_CACHE_TTL_VAR.into()),
     }
     env_set.extend(DISABLE_VARS.map(|var| (var.into(), "1".into())));
-    if one_shot {
+    let key_turn = d.account.as_ref().is_some_and(|a| a.key_file().is_some());
+    if one_shot && !key_turn {
         env_set.push((ENTRYPOINT_VAR.into(), ENTRYPOINT.into()));
-        env_set.push((TERMINAL_TITLE_VAR.into(), "1".into()));
     } else {
         env_remove.push(ENTRYPOINT_VAR.into());
+    }
+    if one_shot {
+        env_set.push((TERMINAL_TITLE_VAR.into(), "1".into()));
     }
 
     Ok(Invocation {
@@ -1086,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn one_shots_are_labelled_ccc_and_launches_drop_an_inherited_label() {
+    fn one_shots_are_labelled_ccc_and_launches_and_key_turns_drop_an_inherited_label() {
         let dir = TempDir::new("claude-entrypoint");
         dir.write_file("team03.token", "sk-ant-oat-secret\n", 0o600);
         dir.write_file("team.key", "sk-ant-api-secret\n", 0o600);
@@ -1112,11 +1120,11 @@ mod tests {
         // `sdk-cli` to a launch.
         for inherited in ["cli", "sdk-cli"] {
             let e = env(&[(ENTRYPOINT_VAR, inherited), (TERMINAL_TITLE_VAR, "0")]);
-            for account in [
-                Some(token.clone()),
-                Some(config_dir.clone()),
-                Some(key.clone()),
-                None,
+            for (account, key_turn) in [
+                (Some(token.clone()), false),
+                (Some(config_dir.clone()), false),
+                (Some(key.clone()), true),
+                (None, false),
             ] {
                 for (mode, is_one_shot) in [
                     (run_mode(), true),
@@ -1133,13 +1141,16 @@ mod tests {
                     d.account = account.clone();
                     let i = d.build(&resolved(), &common(mode)).unwrap();
                     let removed = |var| i.env_remove.iter().any(|k| k == var);
-                    if is_one_shot {
+                    if is_one_shot && !key_turn {
                         assert_eq!(i.env_values(ENTRYPOINT_VAR), [ENTRYPOINT], "{label}");
                         assert!(!removed(ENTRYPOINT_VAR), "{label}");
-                        assert_eq!(i.env_values(TERMINAL_TITLE_VAR), ["1"], "{label}");
                     } else {
                         assert!(i.env_values(ENTRYPOINT_VAR).is_empty(), "{label}");
                         assert!(removed(ENTRYPOINT_VAR), "{label}");
+                    }
+                    if is_one_shot {
+                        assert_eq!(i.env_values(TERMINAL_TITLE_VAR), ["1"], "{label}");
+                    } else {
                         assert!(i.env_values(TERMINAL_TITLE_VAR).is_empty(), "{label}");
                     }
                     assert!(!removed(TERMINAL_TITLE_VAR), "{label}");

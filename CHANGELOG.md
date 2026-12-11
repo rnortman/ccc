@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Fixed: API keys work again for `ccc run` and `ccc resume`.** Since
+  0.8.0, one-shot Claude children have run with
+  `CLAUDE_CODE_ENTRYPOINT=ccc`, and Claude Code does not use an API key
+  while that variable is set. A turn on an API key account now has the
+  variable removed; turns on a subscription profile keep the `ccc` label.
+- **Changed: a usage reading of 100% no longer takes an account out by
+  itself.** The usage endpoint rounds, so it can report 100% while a
+  little quota is left. Readings above 99.9% now count as 99.9%, and an
+  account's quota is treated as spent only once Claude Code has actually
+  refused a turn on it with a usage limit, which `ccc` records as an
+  *exhausted flag* (see "Exhausted flags" in the README). What to expect:
+  - An account whose limit was reached outside `ccc`'s view (another
+    client, a `ccc launch`, a host without the bus) gets tried once; that
+    turn is refused and continued on another account, and the account is
+    then flagged.
+  - A refusal that carries no reset time now also flags the account when
+    its weekly usage reads 99.9% or more, until that window's published
+    reset, so the account is not tried again and again. Below 99.9% such a
+    refusal still only warns, as before. A new warning explains when no
+    usable usage reading was available to check.
+  - With `weekly_reset_earlier_h` set (below), `ccc launch` can land on a
+    drained account read at 100% in its last hours and meet Claude Code's
+    limit message there. Relaunch with `--profile <other>`.
 - **Changed: accounts near their weekly reset now get spent down to the
   last fraction of a percent.** Selection favours an account by its
   remaining quota divided by the hours until its weekly reset, and that
@@ -11,8 +34,9 @@
   instead of resetting unused. This also reaches `ccc launch`: a launch
   can land on an account in its last hour, is not moved elsewhere when it
   hits the limit, and `ccc launch --resume <id>` may pick the same account
-  again until the usage snapshot reads 100%; add `--profile <other>` to
-  move it. Set `min_time_left_h = 1.0` to restore the old behaviour.
+  again until a one-shot turn's refusal flags it or it resets; add
+  `--profile <other>` to move it. Set `min_time_left_h = 1.0` to restore
+  the old behaviour.
 - **New: `[claude.selection] weekly_reset_earlier_h`, one weekly-reset
   offset for every account.** Until now the "treat the weekly reset as
   this many hours earlier" knob could only be set per profile. Set
@@ -25,13 +49,13 @@
   weekly_reset_earlier_h = 2
   ```
 
-  makes each account the clear pick for one-shot turns in its last two
-  hours while it has quota, so it is drained before it resets. Things to
-  know:
+  makes each account the clear pick in its last two hours while it has
+  quota, so it is drained before it resets. Things to know:
+  - It applies to every selection: one-shot turns, `ccc launch`, and the
+    continuation of a turn cut off by a usage limit.
   - The cost: turns running on the account when it runs out are refused
-    and continued once on another account. That continuation, and every
-    `ccc launch`, are chosen without the global offset, so they are not
-    drawn to a second draining account.
+    and continued once elsewhere; a continuation refused again ends in
+    exit 4 and can be resumed.
   - With the Fable reserve on (`reserve_general_for_fable = true`, the
     default), a nearly spent account usually has no general quota left
     over for non-Fable turns, so only Fable turns drain it.
