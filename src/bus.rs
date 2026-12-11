@@ -1571,6 +1571,7 @@ mod tests {
         );
         let spawn = |harness, profile: Option<&str>, auth| SpawnPayload {
             cache_ttl: None,
+            subagent_cache_ttl: None,
             harness,
             model: "m".into(),
             effort: Some(crate::config::Effort::High),

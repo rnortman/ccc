@@ -390,6 +390,10 @@ pub struct ClaudeConfig {
     pub selection: SelectionConfig,
     /// `[claude.api_keys.<name>]`: Claude Platform API key accounts.
     pub api_keys: BTreeMap<String, ApiKeyConfig>,
+    /// On a subscription turn (a `[claude] profiles` login or the ambient
+    /// login, never an API key), set aside a resolved `5m` for Claude Code's
+    /// own main-conversation default and set the subagent bucket to `1h`.
+    pub force_1h_cache_on_subscription: bool,
 }
 
 impl Default for ClaudeConfig {
@@ -403,6 +407,7 @@ impl Default for ClaudeConfig {
             extra_args: Vec::new(),
             selection: SelectionConfig::default(),
             api_keys: BTreeMap::new(),
+            force_1h_cache_on_subscription: true,
         }
     }
 }
@@ -1838,6 +1843,7 @@ mod tests {
         assert!(c.claude.ambient());
         assert_eq!(c.claude.profiles_dir, "~/.claude-profiles");
         assert_eq!(c.claude.token_dir, "~/.claude-tokens");
+        assert!(c.claude.force_1h_cache_on_subscription);
         assert_eq!(c.codex.approval, Approval::Never);
         assert_eq!(c.claude.selection.fable_general_ratio, 0.5);
         assert!(c.claude.selection.reserve_general_for_fable);
@@ -1845,6 +1851,12 @@ mod tests {
             c.claude.selection.general_windows,
             vec!["seven_day", "7-day_opus*"]
         );
+    }
+
+    #[test]
+    fn force_1h_cache_on_subscription_can_be_turned_off() {
+        let c = site_cfg("[claude]\nforce_1h_cache_on_subscription = false\n").unwrap();
+        assert!(!c.claude.force_1h_cache_on_subscription);
     }
 
     #[test]

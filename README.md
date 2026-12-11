@@ -157,7 +157,9 @@ object: `{session, harness, model, effort, profile, agent, cwd, result, native}`
 Feed a follow-up question to the same context with `ccc resume <session-id>`
 (or a trace prefix from `ccc log`, see [Resuming what `ccc log`
 lists](#resuming-what-ccc-log-lists)); the session keeps its harness, model, effort, prompt-cache TTL, working directory and sandbox
-(`--cache-ttl` replaces the TTL for that turn).
+(`--cache-ttl` replaces the TTL for that turn; on a subscription account
+`[claude] force_1h_cache_on_subscription` sets a `5m` aside, see
+[Prompt-cache TTL](#account-selection)).
 `ccc resume <session-id> --fork` starts a new session from the recorded
 transcript instead; the original is left untouched and the new id is printed
 in the trailer. `ccc launch --resume <session-id>` opens the same session
@@ -342,6 +344,7 @@ permission_mode = "auto"   # acceptEdits | auto | bypassPermissions | manual | d
 token_dir = "~/.claude-tokens"
 profiles_dir = "~/.claude-profiles"
 extra_args = []            # appended to the claude argv verbatim
+force_1h_cache_on_subscription = true  # subscription turns: no 5m prompt cache; see Prompt-cache TTL
 
 [claude.selection]
 five_hour_floor_pct = 1.0   # 5-hour window percent *remaining*: util5 99
@@ -517,34 +520,64 @@ when Claude Code's background deadlines are turned off), so such a task keeps
 
 **Prompt-cache TTL.** Claude Code caches a conversation's prefix for 5
 minutes or for 1 hour. A 1-hour cache write costs 2x the input rate and a
-5-minute one 1.25x, so the 1-hour TTL pays only for a session that waits
-between 5 and 60 minutes before its next request; Claude Code's default is
-1h on a subscription within its limits and 5m on an API key account or in
-overage. `cache_ttl` (`5m` or `1h`) sets it for a Claude child through
-`CLAUDE_CODE_PROMPT_CACHE_TTL`. For a one-shot run the first hit wins:
-`--cache-ttl`, `CCC_CACHE_TTL_<AGENT>`, `CCC_CACHE_TTL_ALL`,
-`[agents.<type>] cache_ttl`, `[agents."*"] cache_ttl`, the definition's
-`cache_ttl`; with none of them the child runs on Claude Code's default. The
-result is saved with the session, and `ccc resume` uses the saved value;
-`--cache-ttl` on a resume applies to that turn only. `ccc launch`, in all three
-forms, takes the TTL from `--cache-ttl` alone: a session a human paces waits
-between requests, which is the case the 1-hour TTL pays for, so the
-definition's and the operator's settings, chosen for subagents, do not reach
-it. `ccc which` shows the one-shot value as `cache_ttl=` (`-` for none;
-`cache_ttl`, a string or `null`, with `--json`), not what a launch would use.
-The audit log's `spawn` record carries the TTL the child was built with as
-`cache_ttl`, and the `start` record the flag as `cache_ttl_arg`. A Claude child with no TTL has an inherited
-`CLAUDE_CODE_PROMPT_CACHE_TTL` removed, so it never runs on the TTL of the
-agent or shell above it; set `CCC_CACHE_TTL_ALL` instead of exporting the
-variable. `default` in an override means "no override", not Claude Code's
-default: over a definition's `5m` the way back is `1h`, which also holds
-where Claude Code's own default is 5m. A bad value fails `ccc run`, `ccc
-launch` and `ccc which` for that agent, naming `cache_ttl`, when it resolves
-to Claude; Codex and Goose have no such setting and never read it, and
-`--cache-ttl` given to one is ignored with a note. ccc sets nothing for
-in-process Task subagents (`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`), and
-`FORCE_PROMPT_CACHING_5M` in the environment still wins inside Claude Code.
-The variable's behaviour was checked against Claude Code 2.1.332.
+5-minute one 1.25x, so on an API key the 1-hour TTL pays only for a session
+that waits between 5 and 60 minutes before its next request. Claude Code keeps
+two TTLs: the main conversation's (`CLAUDE_CODE_PROMPT_CACHE_TTL`), and one
+for everything else — subagents, workflows, forks, compaction and session
+titles (`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`). Its defaults are 1h for the
+main conversation on a subscription within its plan usage, 5m for it on an
+API key account or past the plan limit, and 5m for everything else.
+
+`cache_ttl` (`5m` or `1h`) sets the main conversation's TTL for a Claude
+child. For a one-shot run the first hit wins: `--cache-ttl`,
+`CCC_CACHE_TTL_<AGENT>`, `CCC_CACHE_TTL_ALL`, `[agents.<type>] cache_ttl`,
+`[agents."*"] cache_ttl`, the definition's `cache_ttl`; with none of them the
+child runs on Claude Code's default. The result is saved with the session, and
+`ccc resume` uses the saved value; `--cache-ttl` on a resume applies to that
+turn only. `ccc launch`, in all three forms and on every account, takes the
+TTL from `--cache-ttl` alone: a session a human paces waits between requests,
+which is the case the 1-hour TTL pays for, so the definition's and the
+operator's settings, chosen for subagents, do not reach it.
+
+`[claude] force_1h_cache_on_subscription` (default `true`) changes what that
+value does on a subscription turn: a `[claude] profiles` login or the ambient
+login, never a `[claude.api_keys]` account. There a `5m` from any of the
+above, `--cache-ttl` included, is set aside and the main conversation's
+variable is removed, so Claude Code's subscription default applies: 1h within
+plan usage, and Claude Code's own drop to 5m past the limit. stderr says so:
+`note: cache_ttl 5m replaced by Claude Code's subscription default (1h within
+plan usage) on <profile> ([claude] force_1h_cache_on_subscription)`. A `1h` is
+kept as set. The other bucket is set to `1h`
+(`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h`), which ccc sets on no other turn.
+On an API key turn the value applies unchanged and the subagent variable is
+removed. The value saved with the session is the one resolved above, not the
+forced one, so a resume on another kind of account gets that account's rule.
+Two cases pay the 1-hour write rate on the subagent bucket while the knob is
+on, since Claude Code holds that explicit `1h` whatever the billing: a
+subscription past its plan limit, drawing on usage credits; and an ambient
+login or `auth = "config-dir"` profile that is in fact signed in to a Console
+(API-billed) account, which ccc cannot tell from a subscription. Such a user
+sets the knob to `false`, which restores the behaviour above on every account.
+
+`ccc which` shows both values the account it picks would get, for a one-shot
+run, as `cache_ttl=` and `subagent_cache_ttl=` (`-` for none, meaning Claude
+Code's own default; `cache_ttl` and `subagent_cache_ttl`, a string or `null`,
+with `--json`), not what a launch would use. The audit log's `spawn` record
+carries the two TTLs the child was built with as `cache_ttl` and
+`subagent_cache_ttl`, and the `start` record the flag as `cache_ttl_arg`. A
+non-null `subagent_cache_ttl`, in either, marks a forced subscription turn. A
+Claude child given no value for a variable has an inherited one removed, so it
+never runs on the TTL of the agent or shell above it; set `CCC_CACHE_TTL_ALL`
+instead of exporting the variable. `default` in an override means "no
+override", not Claude Code's default: over a definition's `5m` the way back is
+`1h`, which also holds where Claude Code's own default is 5m. A bad value
+fails `ccc run`, `ccc launch` and `ccc which` for that agent, naming
+`cache_ttl`, when it resolves to Claude; Codex and Goose have no such setting
+and never read it, and `--cache-ttl` given to one is ignored with a note.
+`FORCE_PROMPT_CACHING_5M` in the environment still wins inside Claude Code,
+on a forced turn too; so does an operator's own `promptCacheTtl` setting for
+the main conversation wherever ccc removes its variable. Both variables'
+behaviour was checked against Claude Code 2.1.346.
 
 A non-empty `profiles` list turns on everything that follows. With a profile,
 under either `auth`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
@@ -1463,7 +1496,8 @@ against the expanded model, so `--model fable` picks a profile with Fable
 budget. A bad `[launch]` value fails only a roleless launch, naming the key,
 and a `--effort` on the command line bypasses a bad `[launch] effort`. The
 prompt-cache TTL is `--cache-ttl` or Claude Code's default, as for every
-launch; there is no `[launch]` key for it.
+launch, with a `5m` set aside on a subscription while `[claude]
+force_1h_cache_on_subscription` is on; there is no `[launch]` key for it.
 
 The session is recorded like any other launch, with no agent, and
 `ccc resume` and `ccc launch --resume` reopen it with its model, effort and
@@ -1488,8 +1522,9 @@ sandbox and working directory come from the record, so `--cwd` and
 the session ran under. A session whose `ccc` is still running is refused with the same
 message as `ccc resume`; fork it instead. The prompt-cache TTL is the one
 recorded setting it does not take from the record: it is `--cache-ttl` or
-Claude Code's default, and the record keeps its value for a later
-`ccc resume`.
+Claude Code's default, with a `5m` set aside on a subscription while
+`[claude] force_1h_cache_on_subscription` is on, and the record keeps its
+value for a later `ccc resume`.
 
 `--fork` (on `resume` and `launch --resume`) starts a new session from the
 recorded transcript. The original's sidecar and lock are never touched, so a

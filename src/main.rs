@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agents::AgentDef;
 use crate::config::{CacheTtl, Config, Effort, Harness, ProcessEnv};
+use crate::harness::claude::{cache_ttls, CacheTtls};
 use crate::select::Choice;
 
 /// Exit code for usage, config and agent-definition errors, raised before any
@@ -730,7 +731,19 @@ fn which_with(
     writeln!(
         out,
         "{}",
-        which_output(&r, choice.as_ref(), &keys, &prompt, ctx.sources, as_json)?
+        which_output(
+            &r,
+            choice.as_ref(),
+            &keys,
+            &prompt,
+            ctx.sources,
+            cache_ttls(
+                &r,
+                choice.as_ref().map(|c| &c.account),
+                ctx.cfg.claude.force_1h_cache_on_subscription,
+            ),
+            as_json
+        )?
     )?;
     Ok(0)
 }
@@ -750,12 +763,15 @@ const AMBIENT_LINE: &str = "ambient login ([claude] profiles is empty)";
 /// run under the ambient login, [`AMBIENT_LINE`]), or a JSON object that also
 /// names the two config paths. A Claude resolution without a `choice` is the
 /// ambient login: every other Claude resolution chooses a profile or fails.
+/// The cache TTLs shown, `ttls`, are the ones a one-shot run on the chosen
+/// account would be built with.
 fn which_output(
     r: &resolve::Resolved,
     choice: Option<&Choice>,
     keys: &[select::KeyRow],
     prompt: &str,
     sources: &config::ConfigSources,
+    ttls: CacheTtls,
     as_json: bool,
 ) -> Result<String> {
     if as_json {
@@ -767,7 +783,8 @@ fn which_output(
             "harness": r.harness.as_str(),
             "model": r.model,
             "effort": r.effort.map(config::Effort::as_str),
-            "cache_ttl": r.cache_ttl.map(CacheTtl::as_str),
+            "cache_ttl": ttls.main.map(CacheTtl::as_str),
+            "subagent_cache_ttl": ttls.subagent.map(CacheTtl::as_str),
             "sandbox": r.sandbox.as_str(),
             "prompt": prompt,
             "tools": r.tools,
@@ -788,7 +805,7 @@ fn which_output(
         Ok(serde_json::to_string_pretty(&out)?)
     } else {
         let mut out = format!(
-            "agent={} harness={} model={} effort={} sandbox={} prompt={} profile={} cache_ttl={}",
+            "agent={} harness={} model={} effort={} sandbox={} prompt={} profile={} cache_ttl={} subagent_cache_ttl={}",
             r.label(),
             r.harness,
             r.model,
@@ -796,7 +813,8 @@ fn which_output(
             r.sandbox.as_str(),
             prompt,
             choice.map(|c| c.account.profile.as_str()).unwrap_or("-"),
-            r.cache_ttl.map(CacheTtl::as_str).unwrap_or("-"),
+            ttls.main.map(CacheTtl::as_str).unwrap_or("-"),
+            ttls.subagent.map(CacheTtl::as_str).unwrap_or("-"),
         );
         if r.harness == Harness::Claude && choice.is_none() {
             out.push('\n');
@@ -1943,16 +1961,26 @@ mod tests {
             &[],
             "explorer.md",
             &test_sources(),
+            cache_ttls(&resolved(), None, true),
             false,
         )
         .unwrap();
         assert_eq!(
             text,
-            "agent=explorer harness=claude model=claude-opus-5[1M] effort=low sandbox=read-only prompt=explorer.md profile=- cache_ttl=-\nambient login ([claude] profiles is empty)"
+            "agent=explorer harness=claude model=claude-opus-5[1M] effort=low sandbox=read-only prompt=explorer.md profile=- cache_ttl=- subagent_cache_ttl=1h\nambient login ([claude] profiles is empty)"
         );
 
         let v: serde_json::Value = serde_json::from_str(
-            &which_output(&resolved(), None, &[], "explorer.md", &test_sources(), true).unwrap(),
+            &which_output(
+                &resolved(),
+                None,
+                &[],
+                "explorer.md",
+                &test_sources(),
+                cache_ttls(&resolved(), None, true),
+                true,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(v["agent"], "explorer");
@@ -1962,21 +1990,41 @@ mod tests {
         assert_eq!(v["prompt"], "explorer.md");
         assert_eq!(v["sandbox"], "read-only");
         assert_eq!(v["cache_ttl"], serde_json::Value::Null);
+        assert_eq!(v["subagent_cache_ttl"], "1h");
         let mut five = resolved();
         five.cache_ttl = Some(CacheTtl::FiveMinutes);
-        let text = which_output(&five, None, &[], "explorer.md", &test_sources(), false).unwrap();
+        let text = which_output(
+            &five,
+            None,
+            &[],
+            "explorer.md",
+            &test_sources(),
+            cache_ttls(&five, None, false),
+            false,
+        )
+        .unwrap();
         assert!(
             text.lines()
                 .next()
                 .unwrap()
-                .ends_with(" profile=- cache_ttl=5m"),
+                .ends_with(" profile=- cache_ttl=5m subagent_cache_ttl=-"),
             "{text}"
         );
         let v: serde_json::Value = serde_json::from_str(
-            &which_output(&five, None, &[], "explorer.md", &test_sources(), true).unwrap(),
+            &which_output(
+                &five,
+                None,
+                &[],
+                "explorer.md",
+                &test_sources(),
+                cache_ttls(&five, None, false),
+                true,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(v["cache_ttl"], "5m");
+        assert!(v["subagent_cache_ttl"].is_null());
         assert_eq!(v["tools"], serde_json::json!(["Read", "Grep"]));
         assert!(v["profile"].is_null());
         assert_eq!(v["candidates"], serde_json::json!([]));
@@ -1986,13 +2034,28 @@ mod tests {
         let mut r = resolved();
         r.effort = None;
         r.tools = None;
-        assert!(
-            which_output(&r, None, &[], "explorer.md", &test_sources(), false)
-                .unwrap()
-                .contains("effort=-")
-        );
+        assert!(which_output(
+            &r,
+            None,
+            &[],
+            "explorer.md",
+            &test_sources(),
+            cache_ttls(&r, None, true),
+            false
+        )
+        .unwrap()
+        .contains("effort=-"));
         let v: serde_json::Value = serde_json::from_str(
-            &which_output(&r, None, &[], "explorer.md", &test_sources(), true).unwrap(),
+            &which_output(
+                &r,
+                None,
+                &[],
+                "explorer.md",
+                &test_sources(),
+                cache_ttls(&r, None, true),
+                true,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(v["effort"].is_null());
@@ -2003,7 +2066,16 @@ mod tests {
         r.disallowed_tools = Some(vec!["Agent".into(), "mcp__forgejo".into()]);
         r.allowed_mcp_servers = Some(vec![]);
         let v: serde_json::Value = serde_json::from_str(
-            &which_output(&r, None, &[], "explorer.md", &test_sources(), true).unwrap(),
+            &which_output(
+                &r,
+                None,
+                &[],
+                "explorer.md",
+                &test_sources(),
+                cache_ttls(&r, None, true),
+                true,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -2013,10 +2085,190 @@ mod tests {
         assert_eq!(v["allowed_mcp_servers"], serde_json::json!([]));
         r.allowed_mcp_servers = Some(vec!["forgejo".into()]);
         let v: serde_json::Value = serde_json::from_str(
-            &which_output(&r, None, &[], "explorer.md", &test_sources(), true).unwrap(),
+            &which_output(
+                &r,
+                None,
+                &[],
+                "explorer.md",
+                &test_sources(),
+                cache_ttls(&r, None, true),
+                true,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(v["allowed_mcp_servers"], serde_json::json!(["forgejo"]));
+    }
+
+    #[test]
+    fn which_shows_the_cache_ttls_of_the_account_it_picked() {
+        let mut five = resolved();
+        five.cache_ttl = Some(CacheTtl::FiveMinutes);
+        let login = crate::harness::claude::Account::from_config(
+            &crate::config::ClaudeConfig::default(),
+            "team03",
+            &std::collections::BTreeMap::new(),
+        );
+        let key_cfg: crate::config::ClaudeConfig = toml::from_str(
+            "[api_keys.team]\nkey_file = \"/k/team.key\"\nbudget_usd = 10.0\nmodels = [\"*\"]\n",
+        )
+        .unwrap();
+        let key = crate::harness::claude::Account::for_key(
+            &key_cfg,
+            "team",
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let pick = |account: crate::harness::claude::Account| Choice {
+            account,
+            scored: Vec::new(),
+            degraded: None,
+            warnings: Vec::new(),
+            keys: select::KeyDecision::Paced,
+            paced: select::PacedDecision::Looked {
+                took: None,
+                passed: Vec::new(),
+            },
+            key_notes: Vec::new(),
+            stage: None,
+            holds: None,
+        };
+        let login = pick(login);
+        let key = pick(key);
+        for (choice, force, main, subagent) in [
+            (None, true, None, Some("1h")),
+            (Some(&login), true, None, Some("1h")),
+            (Some(&key), true, Some("5m"), None),
+            (None, false, Some("5m"), None),
+            (Some(&login), false, Some("5m"), None),
+        ] {
+            let label = format!("{:?} force={force}", choice.map(|c| &c.account.profile));
+            let text = which_output(
+                &five,
+                choice,
+                &[],
+                "explorer.md",
+                &test_sources(),
+                cache_ttls(&five, choice.map(|c| &c.account), force),
+                false,
+            )
+            .unwrap();
+            let tail = format!(
+                " cache_ttl={} subagent_cache_ttl={}",
+                main.unwrap_or("-"),
+                subagent.unwrap_or("-")
+            );
+            assert!(
+                text.lines().next().unwrap().ends_with(&tail),
+                "{label}: {text}"
+            );
+            let v: serde_json::Value = serde_json::from_str(
+                &which_output(
+                    &five,
+                    choice,
+                    &[],
+                    "explorer.md",
+                    &test_sources(),
+                    cache_ttls(&five, choice.map(|c| &c.account), force),
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["cache_ttl"], serde_json::json!(main), "{label}");
+            assert_eq!(
+                v["subagent_cache_ttl"],
+                serde_json::json!(subagent),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn which_takes_its_cache_ttls_from_the_configured_knob_and_its_pick() {
+        let fx = which_fixture("which-ttl-wiring", &["team03"]);
+        let dir = fx._dir.path();
+        std::fs::write(
+            dir.join("agents/explorer.md"),
+            "---\nname: explorer\ndescription: Investigates\nharness: claude\nmodel: claude-haiku-4-5\ncache_ttl: 5m\n---\nbody\n",
+        )
+        .unwrap();
+        let key = fx._dir.write_file("tokens/team.key", "sk-ant-api\n", 0o600);
+        let mut on = fx.cfg.clone();
+        on.claude.api_keys.insert(
+            "team".into(),
+            config::ApiKeyConfig::new(&key.display().to_string(), 420.0, &["*"]),
+        );
+        let mut off = on.clone();
+        off.claude.force_1h_cache_on_subscription = false;
+        let now = Timestamp::now();
+        let resets = now
+            .checked_add(jiff::SignedDuration::from_hours(100))
+            .unwrap();
+        let usage = || general_report(now, &[("team03", 40.0, resets)]);
+        // team03 flagged exhausted: no profile can take the work, so the key does.
+        let mut flag = claude_usage_mqtt_core::Exhausted::new(now, None, None);
+        flag.until = Some(resets);
+        let key_pick = || budget::Accounts {
+            keys: [(
+                "team".to_string(),
+                budget::BudgetView {
+                    month: "2026-12".into(),
+                    spent_usd: 0.0,
+                    local_usd: 0.0,
+                    budget_usd: 420.0,
+                    reserve_usd: 0.0,
+                    turns: 0,
+                    unmeasured_turns: 0,
+                    exhausted: None,
+                    remote: false,
+                    broker_unreadable: false,
+                    month_end: resets,
+                    pace_end: resets,
+                    pace_usd: 400.0,
+                    corrections: Vec::new(),
+                    ledger_error: None,
+                    ignored: Vec::new(),
+                },
+            )]
+            .into(),
+            flags: [(
+                "team03".to_string(),
+                [(crate::limits::FIVE_HOUR.to_string(), flag.clone())].into(),
+            )]
+            .into(),
+        };
+
+        for (label, cfg, accounts, profile, main, subagent) in [
+            (
+                "login, on",
+                &on,
+                &no_accounts as &dyn Fn() -> _,
+                "team03",
+                "-",
+                "1h",
+            ),
+            ("login, off", &off, &no_accounts, "team03", "5m", "-"),
+            ("key, on", &on, &key_pick, "team", "5m", "-"),
+        ] {
+            let text = fx.run_read(cfg, now, &usage, accounts, false);
+            let first = text.lines().next().unwrap();
+            assert!(
+                first.ends_with(&format!(
+                    " profile={profile} cache_ttl={main} subagent_cache_ttl={subagent}"
+                )),
+                "{label}: {text}"
+            );
+            let v: serde_json::Value =
+                serde_json::from_str(&fx.run_read(cfg, now, &usage, accounts, true)).unwrap();
+            let json = |s: &str| (s != "-").then(|| s.to_string());
+            assert_eq!(v["cache_ttl"], serde_json::json!(json(main)), "{label}");
+            assert_eq!(
+                v["subagent_cache_ttl"],
+                serde_json::json!(json(subagent)),
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -2033,13 +2285,31 @@ mod tests {
             write_roots: vec![],
             exec_roots: vec!["/e".into()],
         });
-        let text = which_output(&r, None, &[], "explorer.md", &test_sources(), false).unwrap();
+        let text = which_output(
+            &r,
+            None,
+            &[],
+            "explorer.md",
+            &test_sources(),
+            cache_ttls(&r, None, true),
+            false,
+        )
+        .unwrap();
         assert_eq!(
             text.lines().nth(1),
             Some("goose_tools=read,ccc goose_agents=explorer,reviewer read_roots=/w,/r write_roots=- exec_roots=/e")
         );
         let v: serde_json::Value = serde_json::from_str(
-            &which_output(&r, None, &[], "explorer.md", &test_sources(), true).unwrap(),
+            &which_output(
+                &r,
+                None,
+                &[],
+                "explorer.md",
+                &test_sources(),
+                cache_ttls(&r, None, true),
+                true,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -2052,7 +2322,16 @@ mod tests {
             serde_json::json!(["read", "ccc"])
         );
         assert!(serde_json::from_str::<serde_json::Value>(
-            &which_output(&resolved(), None, &[], "explorer.md", &test_sources(), true).unwrap()
+            &which_output(
+                &resolved(),
+                None,
+                &[],
+                "explorer.md",
+                &test_sources(),
+                cache_ttls(&resolved(), None, true),
+                true
+            )
+            .unwrap()
         )
         .unwrap()["goose_policy"]
             .is_null());
@@ -2796,7 +3075,10 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let mut lines = text.lines();
         assert!(
-            lines.next().unwrap().ends_with(" profile=- cache_ttl=-"),
+            lines
+                .next()
+                .unwrap()
+                .ends_with(" profile=- cache_ttl=- subagent_cache_ttl=1h"),
             "{text}"
         );
         assert_eq!(
@@ -3030,6 +3312,7 @@ mod tests {
             &keys,
             "explorer.md",
             &test_sources(),
+            cache_ttls(&resolved(), Some(&choice.account), true),
             false,
         )
         .unwrap();
@@ -3087,6 +3370,7 @@ mod tests {
                 &keys,
                 "explorer.md",
                 &test_sources(),
+                cache_ttls(&resolved(), Some(&choice.account), true),
                 true,
             )
             .unwrap(),
@@ -3175,6 +3459,7 @@ mod tests {
             &rows,
             "explorer.md",
             &test_sources(),
+            cache_ttls(&resolved(), Some(&paced.account), true),
             false,
         )
         .unwrap();
@@ -3194,6 +3479,7 @@ mod tests {
                 &rows,
                 "explorer.md",
                 &test_sources(),
+                cache_ttls(&resolved(), Some(&paced.account), true),
                 true,
             )
             .unwrap(),

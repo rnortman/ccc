@@ -196,6 +196,10 @@ pub struct SpawnPayload {
     /// The prompt-cache TTL the child was built with.
     #[serde(default)]
     pub cache_ttl: Option<CacheTtl>,
+    /// Claude only: the prompt-cache TTL the child's subagent bucket was built
+    /// with; set only on a turn forced to 1h on a subscription.
+    #[serde(default)]
+    pub subagent_cache_ttl: Option<CacheTtl>,
     pub profile: Option<String>,
     pub auth: Option<ClaudeAuth>,
     pub sandbox: Sandbox,
@@ -1669,8 +1673,15 @@ mod tests {
             "session": null,
             "selection_notes": [],
         });
-        let parsed: SpawnPayload = serde_json::from_value(spawn).unwrap();
+        let mut parsed: SpawnPayload = serde_json::from_value(spawn).unwrap();
         assert_eq!(parsed.cache_ttl, None);
+        assert_eq!(parsed.subagent_cache_ttl, None);
+
+        parsed.subagent_cache_ttl = Some(CacheTtl::OneHour);
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(value["subagent_cache_ttl"], "1h");
+        let back: SpawnPayload = serde_json::from_value(value).unwrap();
+        assert_eq!(back.subagent_cache_ttl, Some(CacheTtl::OneHour));
     }
 
     #[test]

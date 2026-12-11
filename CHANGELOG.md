@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Changed by default: Claude runs on a subscription now always use the
+  1-hour prompt cache.** Claude Code can cache a conversation for 5 minutes
+  or for 1 hour. On a Claude subscription (a `[claude] profiles` login or
+  your ambient `claude` login) both cost the same plan usage, so the longer
+  cache is free and saves rebuilding it after a pause. A new setting,
+  `[claude] force_1h_cache_on_subscription`, on by default, makes ccc ignore
+  a `cache_ttl: 5m` on subscription runs, wherever it came from (agent
+  definition, override or `--cache-ttl`, on `run`, `resume` and `launch`),
+  and leave the main conversation on Claude Code's subscription default
+  (1 hour, falling back to 5 minutes once you are past your plan limit).
+  ccc prints a note on stderr when it does this. It also sets Claude Code's
+  subagents, compaction and session titles, which otherwise default to 5
+  minutes, to 1 hour (`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h`). Runs on
+  an API key (`[claude.api_keys]`), where the 1-hour cache costs 1.6x as
+  much, keep the TTL the agent definition or overrides choose.
+  To keep the old behaviour, set `force_1h_cache_on_subscription = false`.
+  Turn it off too if your ambient login or an `auth = "config-dir"` profile
+  is in fact a Console (API-billed) account: ccc cannot tell that apart from
+  a subscription.
+- The audit log's `spawn` record now records the cache TTL the Claude child
+  was actually given (`cache_ttl`, `null` where a `5m` was set aside) and a
+  new `subagent_cache_ttl`; `ccc which` shows both for the account it
+  picks. A Claude child no longer inherits
+  `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` from its parent's environment
+  when ccc sets none.
+
 ## 0.14.0 — 2026-12-11
 
 - **New: an agent definition can deny Claude tools (`disallowed_tools`).**

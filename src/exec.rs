@@ -18,7 +18,7 @@ use crate::audit::{
 use crate::budget::Accounts;
 use crate::bus::{Bus, Live};
 use crate::config::{ApiKeyConfig, CacheTtl, Config, Effort, EnvSource, Harness, ProcessEnv};
-use crate::harness::claude::{Account, ClaudeDriver};
+use crate::harness::claude::{cache_ttls, is_key_turn, Account, CacheTtls, ClaudeDriver};
 use crate::harness::codex::{self, CodexDriver};
 use crate::harness::goose::GooseDriver;
 use crate::harness::{
@@ -1408,7 +1408,7 @@ fn launch_with_ctx(
     inv.env_set.extend(ctx.audit.lineage().child_env());
     let mut notes = notes;
     if let Some((name, _)) = key {
-        if !account.as_ref().is_some_and(|a| a.key_file().is_some()) {
+        if !is_key_turn(account.as_ref()) {
             return Err(not_claude(name, r.harness));
         }
         let warning = format!(
@@ -2390,10 +2390,12 @@ fn spawn_prologue(
             )),
         }
     }
+    let ttls = cache_ttls(r, account, ctx.cfg.claude.force_1h_cache_on_subscription);
     let spawn = spawn_payload(
         r,
         &common.cwd,
         account,
+        ttls,
         common
             .preset_session_id
             .clone()
@@ -2402,6 +2404,9 @@ fn spawn_prologue(
     );
     ctx.audit.spawn(spawn.clone())?;
     if r.harness == Harness::Claude {
+        if let Some(note) = cache_override_note(r, account, ttls) {
+            report(note);
+        }
         if account.is_none() {
             let removed = crate::harness::claude::conflicts_set(ctx.env);
             if !removed.is_empty() {
@@ -2488,10 +2493,24 @@ fn termination_message(term: &Termination, status: &std::process::ExitStatus) ->
     format!("harness terminated with {actual}; requested SIG{} (sender pid {}; reason {}; {}; swept {} descendants)", term.requested, term.by.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into()), term.reason, escalation, term.swept)
 }
 
+/// The note a Claude turn prints when the child is not built with its resolved
+/// `5m` (`ttls.main` differs from it); `None` on every other turn.
+fn cache_override_note(r: &Resolved, account: Option<&Account>, ttls: CacheTtls) -> Option<String> {
+    (r.cache_ttl == Some(CacheTtl::FiveMinutes) && ttls.main != r.cache_ttl).then(|| {
+        format!(
+            "note: cache_ttl 5m replaced by Claude Code's subscription default (1h within plan usage) on {} ([claude] force_1h_cache_on_subscription)",
+            account.map_or(AMBIENT, |a| a.profile.as_str())
+        )
+    })
+}
+
+/// The audit `spawn` payload; `ttls` are the cache TTLs the child is built
+/// with.
 fn spawn_payload(
     r: &Resolved,
     cwd: &Path,
     account: Option<&Account>,
+    ttls: CacheTtls,
     session: Option<String>,
     selection_notes: Vec<String>,
 ) -> SpawnPayload {
@@ -2499,7 +2518,8 @@ fn spawn_payload(
         harness: r.harness,
         model: r.model.clone(),
         effort: r.effort,
-        cache_ttl: r.cache_ttl,
+        cache_ttl: ttls.main,
+        subagent_cache_ttl: ttls.subagent,
         profile: account.map(|a| a.profile.clone()),
         auth: account.map(|a| a.auth),
         sandbox: r.sandbox,
@@ -2526,6 +2546,7 @@ fn driver_for<'a>(
         Harness::Claude => Box::new(ClaudeDriver {
             permission_mode: ctx.cfg.claude.permission_mode,
             account,
+            force_1h_cache_on_subscription: ctx.cfg.claude.force_1h_cache_on_subscription,
             env: ctx.env,
         }),
         Harness::Codex => Box::new(CodexDriver {
@@ -3232,6 +3253,25 @@ mod tests {
                 .insert("CCC_AGENTS_CONFIG".into(), path.display().to_string());
         }
 
+        /// Appends `[claude.api_keys.<name>]` to the installed CLI config, with
+        /// a 0600 key file holding `sk-ant-api-<name>`.
+        #[cfg(target_os = "linux")]
+        fn install_cli_api_key(&mut self, name: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let tokens = self.path("tokens");
+            std::fs::create_dir_all(&tokens).unwrap();
+            let key = tokens.join(format!("{name}.key"));
+            std::fs::write(&key, format!("sk-ant-api-{name}\n")).unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let config = self.path("config.toml");
+            let mut toml = std::fs::read_to_string(&config).unwrap();
+            toml.push_str(&format!(
+                "[claude.api_keys.{name}]\nkey_file = \"{}\"\nbudget_usd = 420.0\nmodels = [\"*\"]\n",
+                key.display()
+            ));
+            std::fs::write(&config, toml).unwrap();
+        }
+
         /// `CCC_CONFIG=<path> CCC_AGENTS_CONFIG=<path>`, shell-quoted, for a
         /// hand-built child environment.
         #[cfg(target_os = "linux")]
@@ -3929,6 +3969,7 @@ mod tests {
             &resolved(),
             Path::new("/srv/work"),
             Some(&account()),
+            cache_ttls(&resolved(), Some(&account()), true),
             Some("preset-session".into()),
             vec![],
         );
@@ -3943,7 +3984,8 @@ mod tests {
         let mut r = resolved();
         r.disallowed_tools = Some(vec!["Agent".into()]);
         r.allowed_mcp_servers = Some(vec![]);
-        let payload = spawn_payload(&r, Path::new("/srv/work"), None, None, vec![]);
+        let ttls = cache_ttls(&r, None, true);
+        let payload = spawn_payload(&r, Path::new("/srv/work"), None, ttls, None, vec![]);
         assert_eq!(payload.disallowed_tools, Some(vec!["Agent".to_string()]));
         let value = serde_json::to_value(&payload).unwrap();
         assert_eq!(value["allowed_mcp_servers"], serde_json::json!([]));
@@ -4869,20 +4911,7 @@ mod tests {
     fn a_forced_launch_warns_on_stderr_before_the_session() {
         let mut f = Fixture::new("launch-forced-stderr");
         f.install_cli_config();
-        let key = f.path("tokens").join("team.key");
-        std::fs::create_dir_all(f.path("tokens")).unwrap();
-        std::fs::write(&key, "sk-ant-api-team\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let config = f.path("config.toml");
-        let mut toml = std::fs::read_to_string(&config).unwrap();
-        toml.push_str(&format!(
-            "[claude.api_keys.team]\nkey_file = \"{}\"\nbudget_usd = 420.0\nmodels = [\"*\"]\n",
-            key.display()
-        ));
-        std::fs::write(&config, toml).unwrap();
+        f.install_cli_api_key("team");
         f.launch_script("exit 0", false);
         let work = f.work();
         let output = f.cli(&[
@@ -6186,6 +6215,7 @@ mod tests {
         let driver = ClaudeDriver {
             permission_mode: PermissionMode::DontAsk,
             account: None,
+            force_1h_cache_on_subscription: true,
             env: &env,
         };
         let common = Common {
@@ -8061,10 +8091,11 @@ mod tests {
         assert_eq!(
             inv.env_set,
             [
-                "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG",
-                "CLAUDE_CODE_DISABLE_AGENT_VIEW"
+                ("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "1h"),
+                ("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1"),
+                ("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1")
             ]
-            .map(|var| (var.to_string(), "1".to_string())),
+            .map(|(var, value)| (var.to_string(), value.to_string())),
             "{inv:?}"
         );
         for var in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] {
@@ -9217,6 +9248,8 @@ mod tests {
         let _lock = test_io_lock();
         use CacheTtl::{FiveMinutes as M5, OneHour as H1};
         let mut f = Fixture::new("resume-limited-retry");
+        // The TTL ladder, not the subscription forcing, is under test.
+        f.cfg.claude.force_1h_cache_on_subscription = false;
         f.token("team03");
         f.token("team04");
         write_ttl_explorer(&f, "5m");
@@ -9273,6 +9306,57 @@ mod tests {
             })
             .collect();
         assert_eq!(spawned, vec![Some(M5), Some(H1), Some(H1)]);
+    }
+
+    /// A forced subscription turn's limit continuation onto an API key runs on
+    /// the definition's resolved TTL, not on the forced turn's values.
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_turn_limited_onto_a_key_continues_on_the_resolved_ttl() {
+        let _lock = test_io_lock();
+        use CacheTtl::{FiveMinutes as M5, OneHour as H1};
+        let mut f = Fixture::new("run-limited-forced-to-key");
+        assert!(f.cfg.claude.force_1h_cache_on_subscription);
+        f.cfg.claude.profiles = vec!["team03".into()];
+        f.token("team03");
+        api_key(&mut f, "team");
+        write_ttl_explorer(&f, "5m");
+        f.env.insert(TTL_VAR.into(), "1h".into());
+        f.env
+            .insert("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL".into(), "5m".into());
+        let ttls = f.path("calls").join("ttl");
+        claude_turns_after(
+            &mut f,
+            &[limited_turn("9f22dd1b-aaaa"), OK_RESULT.to_string()],
+            &format!(
+                "echo \"${{{TTL_VAR}-unset}} ${{CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL-unset}}\" >> '{}'",
+                ttls.display()
+            ),
+        );
+        let usage = || report(vec![snapshot(Timestamp::now(), "team03", 0.0, 10.0)]);
+
+        let (completion, text) = keyed_limited_run(&f, &usage);
+        assert_eq!(completion, 0, "{text}");
+        assert!(text.contains("profile=team"), "{text}");
+        assert_eq!(f.call("ttl"), "unset 1h\n5m unset\n");
+        let spawned: Vec<(Option<String>, Option<CacheTtl>, Option<CacheTtl>)> = launch_records(&f)
+            .into_iter()
+            .filter_map(|r| match r {
+                audit::Record::Spawn(s) => Some((
+                    s.payload.profile,
+                    s.payload.cache_ttl,
+                    s.payload.subagent_cache_ttl,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            spawned,
+            vec![
+                (Some("team03".to_string()), None, Some(H1)),
+                (Some("team".to_string()), Some(M5), None),
+            ]
+        );
     }
 
     /// A refusal whose settling finds usage unreadable is not continued: the
@@ -10028,6 +10112,8 @@ mod tests {
     }
 
     const TTL_VAR: &str = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+    #[cfg(target_os = "linux")]
+    const SUBAGENT_TTL_VAR: &str = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL";
 
     /// The newest trace's start-record flag and spawn-record TTL.
     #[cfg(unix)]
@@ -10040,22 +10126,30 @@ mod tests {
                 _ => None,
             })
             .expect("a start record");
-        let spawn = records
-            .iter()
-            .find_map(|r| match r {
-                audit::Record::Spawn(s) => Some(s.payload.cache_ttl),
-                _ => None,
-            })
-            .expect("a spawn record");
-        (start, spawn)
+        (start, latest_spawn_ttls(env).0)
     }
 
-    /// The TTL variable in the environment the fake Claude last ran with.
+    /// The main and subagent TTLs of the latest invocation's spawn record.
     #[cfg(unix)]
-    fn child_cache_ttl(f: &Fixture) -> Option<String> {
+    fn latest_spawn_ttls(env: &BTreeMap<String, String>) -> (Option<CacheTtl>, Option<CacheTtl>) {
+        latest_records(env)
+            .iter()
+            .find_map(|r| match r {
+                audit::Record::Spawn(s) => {
+                    Some((s.payload.cache_ttl, s.payload.subagent_cache_ttl))
+                }
+                _ => None,
+            })
+            .expect("a spawn record")
+    }
+
+    /// `var`'s value in the environment the fake Claude last ran with.
+    #[cfg(unix)]
+    fn child_env(f: &Fixture, var: &str) -> Option<String> {
+        let prefix = format!("{var}=");
         f.call("env")
             .lines()
-            .find_map(|l| l.strip_prefix("CLAUDE_CODE_PROMPT_CACHE_TTL="))
+            .find_map(|l| l.strip_prefix(&prefix))
             .map(String::from)
     }
 
@@ -10074,6 +10168,8 @@ mod tests {
     fn a_run_records_its_cache_ttl_and_a_resume_flag_replaces_it_for_one_turn() {
         use CacheTtl::{FiveMinutes as M5, OneHour as H1};
         let mut f = Fixture::new("cache-ttl-run-resume");
+        // The TTL ladder, not the subscription forcing, is under test.
+        f.cfg.claude.force_1h_cache_on_subscription = false;
         f.token("team03");
         f.cfg.claude.profiles = vec!["team03".into()];
         write_ttl_explorer(&f, "5m");
@@ -10096,7 +10192,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code, 0);
-        assert_eq!(child_cache_ttl(&f).as_deref(), Some("5m"));
+        assert_eq!(child_env(&f, TTL_VAR).as_deref(), Some("5m"));
         assert_eq!(latest_cache_ttls(&f.env), (None, Some(M5)));
         let saved = || session::load_from(&f.sessions_dir(), id).unwrap().cache_ttl;
         assert_eq!(saved(), Some(M5));
@@ -10119,13 +10215,182 @@ mod tests {
             .unwrap()
         };
         assert_eq!(resume(Some(H1)), 0);
-        assert_eq!(child_cache_ttl(&f).as_deref(), Some("1h"));
+        assert_eq!(child_env(&f, TTL_VAR).as_deref(), Some("1h"));
         assert_eq!(latest_cache_ttls(&f.env), (Some(H1), Some(H1)));
         assert_eq!(saved(), Some(M5));
 
         assert_eq!(resume(None), 0);
-        assert_eq!(child_cache_ttl(&f).as_deref(), Some("5m"));
+        assert_eq!(child_env(&f, TTL_VAR).as_deref(), Some("5m"));
         assert_eq!(latest_cache_ttls(&f.env), (None, Some(M5)));
+    }
+
+    /// The CLI config with `team03` as the one token profile, the `team` API
+    /// key and `force_1h_cache_on_subscription = force`, and both TTL
+    /// variables in the environment the CLI inherits, as a child of an agent
+    /// or a shell that exported them would.
+    #[cfg(target_os = "linux")]
+    fn forcing_fixture(label: &str, force: bool) -> Fixture {
+        let mut f = Fixture::new(label);
+        f.token("team03");
+        f.install_cli_config();
+        let config = f.path("config.toml");
+        let toml = std::fs::read_to_string(&config).unwrap().replacen(
+            "[claude]\n",
+            &format!("[claude]\nforce_1h_cache_on_subscription = {force}\n"),
+            1,
+        );
+        std::fs::write(&config, toml).unwrap();
+        f.install_cli_api_key("team");
+        f.env.insert(TTL_VAR.into(), "1h".into());
+        f.env.insert(SUBAGENT_TTL_VAR.into(), "5m".into());
+        f
+    }
+
+    #[cfg(target_os = "linux")]
+    const FORCED_NOTE: &str = "note: cache_ttl 5m replaced by Claude Code's subscription default (1h within plan usage) on team03 ([claude] force_1h_cache_on_subscription)";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_subscription_run_is_forced_to_1h_and_a_resume_on_a_key_is_not() {
+        use CacheTtl::{FiveMinutes as M5, OneHour as H1};
+        let mut f = forcing_fixture("cache-ttl-forced", true);
+        write_ttl_explorer(&f, "5m");
+        f.claude_script(OK_RESULT);
+        let work = f.work();
+        let id = "9f22dd1b-aaaa";
+
+        let output = f.cli(&[
+            "run",
+            "explorer",
+            "--profile",
+            "team03",
+            "--cwd",
+            &work,
+            "go",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert_eq!(child_env(&f, TTL_VAR), None);
+        assert_eq!(child_env(&f, SUBAGENT_TTL_VAR).as_deref(), Some("1h"));
+        assert_eq!(latest_spawn_ttls(&f.env), (None, Some(H1)));
+        let saved = || session::load_from(&f.sessions_dir(), id).unwrap().cache_ttl;
+        assert_eq!(saved(), Some(M5));
+        assert_eq!(stderr.matches(FORCED_NOTE).count(), 1, "{stderr}");
+
+        // The same session resumed on an API key runs on its recorded TTL.
+        let output = f.cli(&["resume", id, "--profile", "team", "again"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert_eq!(child_env(&f, TTL_VAR).as_deref(), Some("5m"));
+        assert_eq!(child_env(&f, SUBAGENT_TTL_VAR), None);
+        assert_eq!(latest_spawn_ttls(&f.env), (Some(M5), None));
+        assert!(
+            !stderr.contains("force_1h_cache_on_subscription"),
+            "{stderr}"
+        );
+        assert_eq!(saved(), Some(M5));
+
+        // A definition's `1h` is kept on both buckets, without a note.
+        write_ttl_explorer(&f, "1h");
+        let output = f.cli(&[
+            "run",
+            "explorer",
+            "--profile",
+            "team03",
+            "--cwd",
+            &work,
+            "go",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert_eq!(child_env(&f, TTL_VAR).as_deref(), Some("1h"));
+        assert_eq!(child_env(&f, SUBAGENT_TTL_VAR).as_deref(), Some("1h"));
+        assert_eq!(latest_spawn_ttls(&f.env), (Some(H1), Some(H1)));
+        assert!(
+            !stderr.contains("force_1h_cache_on_subscription"),
+            "{stderr}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ambient_run_is_forced_and_its_note_names_the_ambient_login() {
+        let mut f = forcing_fixture("cache-ttl-forced-ambient", true);
+        let config = f.path("config.toml");
+        let toml = std::fs::read_to_string(&config).unwrap().replacen(
+            "profiles = [\"team03\"]\n",
+            "profiles = []\n",
+            1,
+        );
+        std::fs::write(&config, toml).unwrap();
+        write_ttl_explorer(&f, "5m");
+        f.claude_script(OK_RESULT);
+        let work = f.work();
+
+        let output = f.cli(&["run", "explorer", "--cwd", &work, "go"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert_eq!(child_env(&f, TTL_VAR), None);
+        assert_eq!(child_env(&f, SUBAGENT_TTL_VAR).as_deref(), Some("1h"));
+        assert_eq!(latest_spawn_ttls(&f.env), (None, Some(CacheTtl::OneHour)));
+        let note = "note: cache_ttl 5m replaced by Claude Code's subscription default (1h within plan usage) on the ambient login ([claude] force_1h_cache_on_subscription)";
+        assert_eq!(stderr.matches(note).count(), 1, "{stderr}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_the_knob_off_a_subscription_run_keeps_the_ladder() {
+        use CacheTtl::FiveMinutes as M5;
+        let mut f = forcing_fixture("cache-ttl-unforced", false);
+        write_ttl_explorer(&f, "5m");
+        f.claude_script(OK_RESULT);
+        let work = f.work();
+        let output = f.cli(&[
+            "run",
+            "explorer",
+            "--profile",
+            "team03",
+            "--cwd",
+            &work,
+            "go",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert_eq!(child_env(&f, TTL_VAR).as_deref(), Some("5m"));
+        assert_eq!(child_env(&f, SUBAGENT_TTL_VAR), None);
+        assert_eq!(latest_spawn_ttls(&f.env), (Some(M5), None));
+        assert!(
+            !stderr.contains("force_1h_cache_on_subscription"),
+            "{stderr}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_subscription_launch_sets_aside_its_5m_flag() {
+        let mut f = forcing_fixture("cache-ttl-forced-launch", true);
+        std::fs::create_dir_all(f.path("calls")).unwrap();
+        f.launch_script(
+            &format!("env > '{}'\nexit 0", f.path("calls/env").display()),
+            false,
+        );
+        let work = f.work();
+        let output = f.cli(&[
+            "launch",
+            "explorer",
+            "--cwd",
+            &work,
+            "--profile",
+            "team03",
+            "--cache-ttl",
+            "5m",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert_eq!(child_env(&f, TTL_VAR), None);
+        assert_eq!(child_env(&f, SUBAGENT_TTL_VAR).as_deref(), Some("1h"));
+        assert_eq!(latest_spawn_ttls(&f.env), (None, Some(CacheTtl::OneHour)));
+        assert_eq!(stderr.matches(FORCED_NOTE).count(), 1, "{stderr}");
     }
 
     #[test]
@@ -10210,6 +10475,8 @@ mod tests {
     fn a_launch_takes_its_cache_ttl_from_the_flag_alone() {
         use CacheTtl::{FiveMinutes as M5, OneHour as H1};
         let mut f = Fixture::new("cache-ttl-launch");
+        // The TTL ladder, not the subscription forcing, is under test.
+        f.cfg.claude.force_1h_cache_on_subscription = false;
         f.token("team03");
         f.cfg.claude.profiles = vec!["team03".into()];
         write_ttl_explorer(&f, "5m");

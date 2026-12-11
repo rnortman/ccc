@@ -7,7 +7,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::audit::HookKind;
-use crate::config::{expand_tilde_in, ClaudeAuth, ClaudeConfig, EnvSource, PermissionMode};
+use crate::config::{
+    expand_tilde_in, CacheTtl, ClaudeAuth, ClaudeConfig, EnvSource, Harness, PermissionMode,
+};
 use crate::harness::{
     binary_in, check_arg_len, tail, Captured, Common, Driver, HarnessError, Invocation, Io,
     LimitInfo, Origin, Outcome,
@@ -44,6 +46,57 @@ const BG_WAIT_CEILING_VAR: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
 /// cache TTL, or removed when there is none, so a child never runs on a TTL
 /// inherited from the agent or shell above it.
 const PROMPT_CACHE_TTL_VAR: &str = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+/// Claude Code's prompt-cache TTL for everything outside the main
+/// conversation: subagents, workflows, forks, compaction and session titles,
+/// `5m` or `1h` (semantics checked against Claude Code 2.1.346). Set only on a
+/// forced subscription turn (see [`cache_ttls`]), otherwise removed, so a
+/// child never runs on a TTL inherited from the agent or shell above it.
+const SUBAGENT_PROMPT_CACHE_TTL_VAR: &str = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL";
+
+/// The prompt-cache TTLs a Claude child is built with, per Claude Code bucket;
+/// `None`: the variable is removed and Claude Code's own default applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheTtls {
+    pub main: Option<CacheTtl>,
+    pub subagent: Option<CacheTtl>,
+}
+
+/// Whether a Claude turn on `account` spends an API key's budget: `account` is
+/// an API key ([`Account::key_file`]). `None`, the ambient login, is not.
+pub fn is_key_turn(account: Option<&Account>) -> bool {
+    account.is_some_and(|a| a.key_file().is_some())
+}
+
+/// `r`'s TTLs on `account` (`None`: the ambient login). A Claude turn that is
+/// not a key turn ([`is_key_turn`]) is a subscription turn; with
+/// `force_1h_cache_on_subscription` set it keeps only a resolved `1h` on the main
+/// bucket, leaving Claude Code's subscription default in place of a `5m`, and
+/// sets the subagent bucket to `1h`. Every other Claude turn gets the
+/// resolved TTL on the main bucket and nothing on the subagent one; any other
+/// harness gets nothing.
+pub fn cache_ttls(
+    r: &Resolved,
+    account: Option<&Account>,
+    force_1h_cache_on_subscription: bool,
+) -> CacheTtls {
+    if r.harness != Harness::Claude {
+        return CacheTtls {
+            main: None,
+            subagent: None,
+        };
+    }
+    if !is_key_turn(account) && force_1h_cache_on_subscription {
+        CacheTtls {
+            main: r.cache_ttl.filter(|t| *t == CacheTtl::OneHour),
+            subagent: Some(CacheTtl::OneHour),
+        }
+    } else {
+        CacheTtls {
+            main: r.cache_ttl,
+            subagent: None,
+        }
+    }
+}
 /// Claude Code features ccc turns off in every child, each by setting its
 /// variable to `1` (semantics checked against Claude Code 2.1.337):
 ///
@@ -346,10 +399,12 @@ fn read_token(path: &Path, what: &str) -> Result<String> {
     Ok(token.trim().to_string())
 }
 
-/// The Claude harness: an account and a permission mode.
+/// The Claude harness: an account, a permission mode and whether a
+/// subscription turn's cache TTLs are forced to 1h (see [`cache_ttls`]).
 pub struct ClaudeDriver<'a> {
     pub permission_mode: PermissionMode,
     pub account: Option<Account>,
+    pub force_1h_cache_on_subscription: bool,
     pub env: &'a dyn EnvSource,
 }
 
@@ -469,13 +524,18 @@ fn build(r: &Resolved, c: &Common, d: &ClaudeDriver) -> Result<Invocation> {
     if one_shot {
         env_set.push((BG_WAIT_CEILING_VAR.into(), "0".into()));
     }
-    match r.cache_ttl {
-        Some(ttl) => env_set.push((PROMPT_CACHE_TTL_VAR.into(), ttl.as_str().into())),
-        None => env_remove.push(PROMPT_CACHE_TTL_VAR.into()),
+    let ttls = cache_ttls(r, d.account.as_ref(), d.force_1h_cache_on_subscription);
+    for (var, ttl) in [
+        (PROMPT_CACHE_TTL_VAR, ttls.main),
+        (SUBAGENT_PROMPT_CACHE_TTL_VAR, ttls.subagent),
+    ] {
+        match ttl {
+            Some(ttl) => env_set.push((var.into(), ttl.as_str().into())),
+            None => env_remove.push(var.into()),
+        }
     }
     env_set.extend(DISABLE_VARS.map(|var| (var.into(), "1".into())));
-    let key_turn = d.account.as_ref().is_some_and(|a| a.key_file().is_some());
-    if one_shot && !key_turn {
+    if one_shot && !is_key_turn(d.account.as_ref()) {
         env_set.push((ENTRYPOINT_VAR.into(), ENTRYPOINT.into()));
     } else {
         env_remove.push(ENTRYPOINT_VAR.into());
@@ -805,6 +865,7 @@ mod tests {
         ClaudeDriver {
             permission_mode: PermissionMode::DontAsk,
             account: None,
+            force_1h_cache_on_subscription: true,
             env,
         }
     }
@@ -1044,40 +1105,110 @@ mod tests {
         };
         let key = Account::for_key(&key_config(&dir), "team", &env(&[])).unwrap();
 
-        // The driver's env carries another value, as a child of an agent or
-        // a shell that exported one would.
-        let e = env(&[(PROMPT_CACHE_TTL_VAR, "1h")]);
-        for account in [Some(token), Some(config_dir), Some(key), None] {
-            for mode in [
-                run_mode(),
-                one_shot(resumed("9f22dd1b", false)),
-                interactive("/ccc", Origin::Fresh),
-                interactive("/ccc", resumed("9f22dd1b", true)),
+        // The driver's env carries other values, as a child of an agent or a
+        // shell that exported them would.
+        let e = env(&[
+            (PROMPT_CACHE_TTL_VAR, "1h"),
+            (SUBAGENT_PROMPT_CACHE_TTL_VAR, "5m"),
+        ]);
+        let one = |i: &Invocation, var: &str, want: Option<&str>, label: &str| {
+            let removed = i.env_remove.iter().filter(|k| *k == var).count();
+            match want {
+                Some(v) => {
+                    assert_eq!(i.env_values(var), [v], "{var} {label}");
+                    assert_eq!(removed, 0, "{var} {label}");
+                }
+                None => {
+                    assert!(i.env_values(var).is_empty(), "{var} {label}");
+                    assert_eq!(removed, 1, "{var} {label}");
+                }
+            }
+        };
+        for (account, subscription) in [
+            (Some(token), true),
+            (Some(config_dir), true),
+            (Some(key), false),
+            (None, true),
+        ] {
+            for force in [true, false] {
+                let forced = subscription && force;
+                for mode in [
+                    run_mode(),
+                    one_shot(resumed("9f22dd1b", false)),
+                    interactive("/ccc", Origin::Fresh),
+                    interactive("/ccc", resumed("9f22dd1b", true)),
+                ] {
+                    for ttl in [None, Some(CacheTtl::FiveMinutes), Some(CacheTtl::OneHour)] {
+                        let label = format!(
+                            "{:?} force={force} {ttl:?} {mode:?}",
+                            account.as_ref().map(|a| a.auth)
+                        );
+                        let mut d = driver(&e);
+                        d.account = account.clone();
+                        d.force_1h_cache_on_subscription = force;
+                        let mut r = resolved();
+                        r.cache_ttl = ttl;
+                        let i = d.build(&r, &common(mode.clone())).unwrap();
+                        let main = match (forced, ttl) {
+                            (true, Some(CacheTtl::FiveMinutes)) => None,
+                            (_, ttl) => ttl.map(CacheTtl::as_str),
+                        };
+                        one(&i, PROMPT_CACHE_TTL_VAR, main, &label);
+                        let subagent = forced.then_some("1h");
+                        one(&i, SUBAGENT_PROMPT_CACHE_TTL_VAR, subagent, &label);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_ttls_force_1h_only_on_a_claude_subscription_turn_with_the_knob_on() {
+        let dir = TempDir::new("claude-cache-ttls");
+        dir.write_file("team.key", "sk-ant-api-secret\n", 0o600);
+        let token = Account {
+            profile: "team03".into(),
+            auth: ClaudeAuth::Token,
+            token_dir: PathBuf::from("/tokens"),
+            profiles_dir: PathBuf::from("/profiles"),
+            key_file: None,
+        };
+        let config_dir = Account {
+            profile: "personal".into(),
+            auth: ClaudeAuth::ConfigDir,
+            token_dir: PathBuf::from("/tokens"),
+            profiles_dir: PathBuf::from("/profiles"),
+            key_file: None,
+        };
+        let key = Account::for_key(&key_config(&dir), "team", &env(&[])).unwrap();
+        let ttls = |main, subagent| CacheTtls { main, subagent };
+        let hour = Some(CacheTtl::OneHour);
+        for harness in [Harness::Claude, Harness::Codex, Harness::Goose] {
+            for (account, subscription) in [
+                (Some(&token), true),
+                (Some(&config_dir), true),
+                (Some(&key), false),
+                (None, true),
             ] {
-                let label = format!("{:?} {mode:?}", account.as_ref().map(|a| a.auth));
-                let mut d = driver(&e);
-                d.account = account.clone();
-
-                let mut r = resolved();
-                r.cache_ttl = Some(CacheTtl::FiveMinutes);
-                let i = d.build(&r, &common(mode.clone())).unwrap();
-                assert_eq!(i.env_values(PROMPT_CACHE_TTL_VAR), ["5m"], "{label}");
-                assert!(
-                    !i.env_remove.iter().any(|k| k == PROMPT_CACHE_TTL_VAR),
-                    "{label}"
-                );
-
-                r.cache_ttl = None;
-                let i = d.build(&r, &common(mode)).unwrap();
-                assert!(i.env_values(PROMPT_CACHE_TTL_VAR).is_empty(), "{label}");
-                assert_eq!(
-                    i.env_remove
-                        .iter()
-                        .filter(|k| *k == PROMPT_CACHE_TTL_VAR)
-                        .count(),
-                    1,
-                    "{label}"
-                );
+                for force in [true, false] {
+                    for ttl in [None, Some(CacheTtl::FiveMinutes), hour] {
+                        let mut r = resolved();
+                        r.harness = harness;
+                        r.cache_ttl = ttl;
+                        let want = match (harness, subscription && force, ttl) {
+                            (Harness::Codex | Harness::Goose, _, _) => ttls(None, None),
+                            (Harness::Claude, true, Some(CacheTtl::OneHour)) => ttls(hour, hour),
+                            (Harness::Claude, true, _) => ttls(None, hour),
+                            (Harness::Claude, false, ttl) => ttls(ttl, None),
+                        };
+                        assert_eq!(
+                            cache_ttls(&r, account, force),
+                            want,
+                            "{harness:?} {:?} force={force} {ttl:?}",
+                            account.map(|a| a.auth)
+                        );
+                    }
+                }
             }
         }
     }
@@ -1304,6 +1435,7 @@ mod tests {
             vec![
                 (TOKEN_VAR.to_string(), "sk-ant-oat-secret".to_string()),
                 (BG_WAIT_CEILING_VAR.to_string(), "0".to_string()),
+                (SUBAGENT_PROMPT_CACHE_TTL_VAR.to_string(), "1h".to_string()),
                 (DISABLE_VARS[0].to_string(), "1".to_string()),
                 (DISABLE_VARS[1].to_string(), "1".to_string()),
                 (ENTRYPOINT_VAR.to_string(), ENTRYPOINT.to_string()),
@@ -1339,6 +1471,7 @@ mod tests {
                 vec![
                     (TOKEN_VAR.to_string(), "secret".to_string()),
                     (BG_WAIT_CEILING_VAR.to_string(), "0".to_string()),
+                    (SUBAGENT_PROMPT_CACHE_TTL_VAR.to_string(), "1h".to_string()),
                     (DISABLE_VARS[0].to_string(), "1".to_string()),
                     (DISABLE_VARS[1].to_string(), "1".to_string()),
                     (ENTRYPOINT_VAR.to_string(), ENTRYPOINT.to_string()),
