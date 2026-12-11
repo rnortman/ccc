@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.0 — 2026-12-11
+
 - **Changed by default: Claude runs on a subscription now always use the
   1-hour prompt cache.** Claude Code can cache a conversation for 5 minutes
   or for 1 hour. On a Claude subscription (a `[claude] profiles` login or
