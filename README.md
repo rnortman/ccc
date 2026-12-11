@@ -314,7 +314,8 @@ extra_args = []            # appended to the claude argv verbatim
 [claude.selection]
 five_hour_floor_pct = 1.0   # 5-hour window percent *remaining*: util5 99
 five_hour_knee_pct = 15.0   # util5 85
-min_time_left_h = 1.0
+min_time_left_h = 0.1
+# weekly_reset_earlier_h = 2.0   # default for every profile; 0 <= h < 168; unset: none
 stale_grace_s = 3600
 fable_models = ["*fable*"]                        # globs over the resolved model
 general_windows = ["seven_day", "7-day_opus*"]    # globs over snapshot window keys
@@ -605,9 +606,19 @@ table naming a profile that is not in `profiles` is refused.
 Two knobs steer selection toward an account, each set on the profile's
 `[claude.selection.profile.<name>]` table and, per model, in its
 `[[claude.selection.profile.<name>.by_model]]` rules (see "Configuration").
+The weekly-reset override can also be set for every profile at once, as
+`[claude.selection] weekly_reset_earlier_h`; `weight` cannot.
 Each knob resolves on its own: the first `by_model` rule whose `models` glob
 matches the resolved model (case-insensitive, the same string `fable_models`
 sees), if that rule sets the knob; else the profile table; else the default.
+The weekly-reset override's default is `[claude.selection]
+weekly_reset_earlier_h` when set, else none. It is not applied to a `ccc
+launch`, nor to the continuation of a usage-limited turn (see "Usage
+limits"). Neither is continued if it hits a limit, and their selection uses
+only the per-profile and rule overrides. A
+profile opts out of it with its own `weekly_reset_earlier_h = 0`, which moves
+nothing; a profile's `weekly_reset_at` likewise replaces it, also in a week
+where that time is not applied.
 Only the first matching rule is consulted — a knob it leaves unset falls back
 to the profile table, not to a later rule. A rule must set at least one knob,
 since a rule that set nothing would still stop every later rule from matching.
@@ -628,14 +639,56 @@ since a rule that set nothing would still stop every later rule from matching.
 Once a moved reset has passed, `hours_x` sits at `min_time_left_h` until the
 snapshot reports the next real reset, so the account keeps its pull for as
 long as it has quota left; `min_time_left_h` therefore sets how strong that
-pull is. Neither knob can turn a zero score positive or a positive one zero,
+pull is.
+
+**Draining accounts before they reset.** An account's last fraction of a
+percent scores `remaining / min_time_left_h` at best, so without help it
+loses to any ordinary mid-week account and resets with that remainder unspent.
+The one line
+
+```toml
+[claude.selection]
+weekly_reset_earlier_h = 2   # or another number of hours
+```
+
+with the floor's default of 0.1 makes every account the clear choice for
+one-shot turns in its last two hours while it has quota (it scores `10 ×
+remaining`), so it is spent down before it resets. The floor is the other
+half: raising `min_time_left_h` weakens the drain in proportion. The Fable
+reserve still applies: with `reserve_general_for_fable = true`, the default, a
+non-Fable turn sees only the general remainder above `fable_general_ratio ×`
+the Fable remainder, and a nearly spent account usually has none, so it scores
+0 (`general quota is held for Fable`) and only Fable turns drain it.
+`reserve_general_for_fable = false` lets every turn drain it, and gives up the
+reserve everywhere. The cost:
+
+- Every one-shot turn running on the account when it crosses its limit is
+  refused and continued once on another account (see "Usage limits"), each
+  resuming its session there. The refusal normally flags the bucket
+  exhausted, after which selection skips the account. The continuation is
+  chosen without the reset default, so another account in its last two
+  hours does not draw it. The floor still applies to it, as it does to a
+  launch. In an account's last hour, a small remainder can win a
+  continuation. A continuation refused there is not continued again and
+  ends in exit 4.
+- `ccc launch` does not use the reset default, but the floor does reach it,
+  on every installation and whether or not the reset default is set: in an
+  account's last hour a small remainder can win a launch. A launch that hits
+  a limit is not continued and raises no flag, and until the usage snapshot
+  reads 100, `ccc launch --resume <id>` scores the account the same way and
+  can be drawn back to it; relaunch with `ccc launch --resume <id> --profile
+  <other>`.
+
+Neither knob can turn a zero score positive or a positive one zero,
 so they reorder candidates within a tier and never move one across tiers,
 and they do not change when an API key may spend or which stage a candidate
 is in. The fallback to `profiles`
 order has no scores and ignores them. `ccc which` notes each knob that did
 something on the candidate's row (`weight 1.5`, `general reset moved 36 h
 earlier, to <time>`, `weekly_reset_at <time> not applied to the Fable bucket:
-…`, each with ` (by_model rule <n>)` when a rule set it), and its `--json`
+…`, each with ` (by_model rule <n>)` when a rule set it, or ` ([claude.selection]
+weekly_reset_earlier_h)` when the global default did; `ccc which` previews a
+one-shot turn, so it shows that default applied), and its `--json`
 adds each candidate's `weight` and effective resets `resets_g`/`resets_f`.
 `--profile` bypasses selection, and with it the knobs. The knobs do not
 change which account holds the interactive reserve: the weekly-reset override
@@ -796,7 +849,9 @@ record of a failed turn shows `terminal_reason`, `api_error_status`,
 A limited turn is continued once on another account: `ccc` sets the limited profile aside,
 selects again, and when another profile wins outright it resumes the session
 there with the prompt `Your previous turn was cut off by a usage limit on
-another account. Continue from where you stopped.` That turn's result and
+another account. Continue from where you stopped.` That selection leaves out
+the `[claude.selection] weekly_reset_earlier_h` default (see "Priority
+knobs"), since the continuation is not continued again. That turn's result and
 trailer — its profile — are the invocation's, and stderr names the hand-off
 (`ccc: <profile> hit a usage limit: <message>; continuing session <id> on
 <other>`). There is no retry when `--profile` was given, when no other profile

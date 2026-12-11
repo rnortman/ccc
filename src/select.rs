@@ -41,7 +41,7 @@ use crate::harness::claude::Account;
 use crate::harness::diag;
 use crate::limits;
 use crate::tuning::{
-    rule_suffix, weight_note, AccountPriority, NotApplied, ResetApplied, Tuning, WEEK_HOURS,
+    reset_suffix, weight_note, AccountPriority, NotApplied, ResetApplied, Tuning, WEEK_HOURS,
 };
 use crate::usage::{ProfileUsage, UsageReport, UsageSource};
 
@@ -348,11 +348,33 @@ struct Features {
     moved_f: Option<ResetApplied>,
 }
 
-/// Whether a selection may overflow to an API key.
-#[derive(Clone, Copy)]
-pub struct Keys {
-    /// False for a turn at the terminal: no key is considered.
-    pub eligible: bool,
+/// The kind of turn being selected for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// A fresh one-shot turn: API keys are considered and the
+    /// `[claude.selection] weekly_reset_earlier_h` default is applied, because
+    /// a refusal at a limit is continued once on another account.
+    OneShot,
+    /// The continuation of a usage-limited one-shot turn: API keys are
+    /// considered, and the `[claude.selection] weekly_reset_earlier_h` default
+    /// is not applied, because a continuation is not continued again.
+    Continuation,
+    /// A turn at the terminal: no API key is considered, and the
+    /// `[claude.selection] weekly_reset_earlier_h` default is not applied,
+    /// because nothing continues it.
+    Terminal,
+}
+
+impl Turn {
+    /// Whether API keys are considered for this turn.
+    pub fn keys_eligible(self) -> bool {
+        self != Turn::Terminal
+    }
+
+    /// Whether the `[claude.selection] weekly_reset_earlier_h` default applies.
+    pub fn applies_reset_default(self) -> bool {
+        self == Turn::OneShot
+    }
 }
 
 /// What selection made of the API keys.
@@ -421,7 +443,9 @@ pub struct Choice {
 /// and some candidate has no flag in force for the model, preference order
 /// does.
 ///
-/// Profiles and keys named in `exclude` are not considered at all.
+/// Profiles and keys named in `exclude` are not considered at all. A turn at
+/// the terminal considers no key. A turn at the terminal and the continuation
+/// of a limited turn score without `tuning`'s global weekly-reset default.
 ///
 /// `accounts` is the account read: called at most once, always when there is
 /// a candidate profile, and otherwise only when a key passes the gates that
@@ -440,9 +464,19 @@ pub fn choose(
     now: Timestamp,
     usage: &UsageSource,
     exclude: &[String],
-    keys: Keys,
+    turn: Turn,
     accounts: &dyn Fn() -> Accounts,
 ) -> Result<Choice> {
+    let without_default;
+    let tuning = if !turn.applies_reset_default() && tuning.weekly_reset_earlier.is_some() {
+        without_default = Tuning {
+            weekly_reset_earlier: None,
+            ..tuning.clone()
+        };
+        &without_default
+    } else {
+        tuning
+    };
     let mut candidates: Vec<Account> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut looked_for: Vec<String> = Vec::new();
@@ -512,7 +546,7 @@ pub fn choose(
             .cloned()
             .expect("the scored profiles are the candidate profiles")
     };
-    let keys_ineligible = !keys.eligible || claude.api_keys.is_empty();
+    let keys_ineligible = !turn.keys_eligible() || claude.api_keys.is_empty();
 
     // `quota`: a profile scoring above zero with both reserves in force.
     let mut scored = score(Holds {
@@ -1233,7 +1267,7 @@ fn score_one(
 
 /// What the account's knobs did to its score, for a usable candidate: its
 /// weight when not 1, then per bucket an override that moved its reset or was
-/// not applied.
+/// not applied, each with the rule or global default it came from.
 fn knob_notes(f: &Features) -> Vec<String> {
     let p = &f.priority;
     let mut notes: Vec<String> = weight_note(p.weight, p.weight_rule).into_iter().collect();
@@ -1257,7 +1291,7 @@ fn knob_notes(f: &Features) -> Vec<String> {
                 format!("weekly_reset_at {at} not applied to the {bucket} bucket: {why}")
             }
         };
-        notes.push(format!("{note}{}", rule_suffix(p.reset_rule)));
+        notes.push(format!("{note}{}", reset_suffix(p.reset_source)));
     }
     notes
 }
@@ -2596,6 +2630,299 @@ mod tests {
         );
     }
 
+    /// The default `Tuning` with the global weekly-reset default at `h` hours.
+    fn reset_default(h: i64) -> Tuning {
+        Tuning::default().overlay(&TuningLayer {
+            weekly_reset_earlier: Some(SignedDuration::from_hours(h)),
+            ..TuningLayer::default()
+        })
+    }
+
+    #[test]
+    fn the_global_reset_default_moves_a_profile_without_a_table_and_says_so() {
+        let sel = SelectionConfig::default();
+        let usage = profile("p", 0.0, 40.0, Some(80.0));
+        let s = score_one(&sel, &reset_default(2), OPUS, &usage, now(), true, 0.0);
+        assert!((s.general.unwrap().hours - 98.0).abs() < 1e-9);
+        assert!((s.fable.unwrap().hours - 98.0).abs() < 1e-9);
+        let to = at(98).unwrap();
+        assert_eq!(
+            s.notes,
+            ["general", "Fable"].map(|b| format!(
+                "{b} reset moved 2 h earlier, to {to} ([claude.selection] weekly_reset_earlier_h)"
+            ))
+        );
+
+        // A profile opting out with a zero offset of its own says nothing.
+        let opted_out = reset_default(2).overlay(&TuningLayer {
+            accounts: BTreeMap::from([(
+                "p".to_string(),
+                AccountLayer {
+                    priority: priority(None, Some(WeeklyReset::EarlierBy(SignedDuration::ZERO))),
+                    ..AccountLayer::default()
+                },
+            )]),
+            ..TuningLayer::default()
+        });
+        let s = score_one(&sel, &opted_out, OPUS, &usage, now(), true, 0.0);
+        assert!((s.general.unwrap().hours - 100.0).abs() < 1e-9);
+        assert!(s.notes.is_empty(), "{s:?}");
+    }
+
+    /// `nearly` has 0.1 points of general quota left 1.1 h before its reset,
+    /// and a Fable bucket `nearly_fable` percent used when given; `midweek`
+    /// has 25.3 points 59.1 h before its.
+    fn drain_scenario(
+        nearly_fable: Option<f64>,
+    ) -> (crate::testutil::TempDir, ClaudeConfig, UsageSource) {
+        let dir = crate::testutil::TempDir::new("select-drain");
+        for p in ["nearly", "midweek"] {
+            dir.write_file(&format!("{p}.token"), "t\n", 0o600);
+        }
+        let cfg = claude_config(dir.path(), &["nearly", "midweek"]);
+        let usage = |name: &str, util_g: f64, resets_in_h: f64| ProfileUsage {
+            profile: name.to_string(),
+            auth: AuthState::Ok,
+            stale_reason: None,
+            updated_at: now(),
+            windows: vec![
+                window(FIVE_HOUR, 0.0, 3),
+                UsageWindow {
+                    key: "seven_day".to_string(),
+                    utilization: util_g,
+                    resets_at: Some(
+                        now()
+                            .checked_add(SignedDuration::from_secs_f64(resets_in_h * 3600.0))
+                            .unwrap(),
+                    ),
+                },
+            ],
+        };
+        let mut nearly = usage("nearly", 99.9, 1.1);
+        if let Some(f) = nearly_fable {
+            nearly.windows.push(window("7-day_fable", f, 100));
+        }
+        let r = reported(vec![nearly, usage("midweek", 74.7, 59.1)]);
+        (dir, cfg, r)
+    }
+
+    fn drain_pick(cfg: &ClaudeConfig, tuning: &Tuning, r: &UsageSource, turn: Turn) -> Choice {
+        pick_read(cfg, tuning, OPUS, r, &[], Accounts::default(), turn)
+            .0
+            .unwrap()
+    }
+
+    fn row<'a>(choice: &'a Choice, name: &str) -> &'a Scored {
+        choice.scored.iter().find(|s| s.profile == name).unwrap()
+    }
+
+    #[test]
+    fn the_reset_default_and_the_floor_together_drain_a_nearly_spent_account() {
+        let (_dir, mut cfg, r) = drain_scenario(None);
+
+        // The defaults: no reset default, so the remainder loses.
+        let c = drain_pick(&cfg, &tun(), &r, Turn::OneShot);
+        assert_eq!(c.account.profile, "midweek");
+        assert!((row(&c, "nearly").general.unwrap().hours - 1.1).abs() < 1e-9);
+
+        // The reset default under a 1.0 h floor still loses: 0.1 / 1.0.
+        cfg.selection.min_time_left_h = 1.0;
+        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        assert_eq!(c.account.profile, "midweek");
+        assert!((row(&c, "nearly").score - 0.1).abs() < 1e-9);
+
+        // Both: 0.1 / 0.1.
+        cfg.selection.min_time_left_h = SelectionConfig::default().min_time_left_h;
+        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        assert_eq!(c.account.profile, "nearly");
+        let nearly = row(&c, "nearly");
+        assert_eq!(nearly.general.unwrap().hours, 0.1);
+        assert!((nearly.score - 1.0).abs() < 1e-9, "{nearly:?}");
+    }
+
+    #[test]
+    fn the_fable_reserve_keeps_a_draining_account_from_non_fable_turns() {
+        // 0.1 general left against 10.3 Fable: the reserve (0.5 × 10.3)
+        // holds all of it, so the drain does not reach a non-Fable turn.
+        let (_dir, mut cfg, r) = drain_scenario(Some(89.7));
+        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        assert_eq!(c.account.profile, "midweek");
+        let nearly = row(&c, "nearly");
+        assert_eq!(nearly.general.unwrap().hours, 0.1);
+        assert_eq!((nearly.score, nearly.held), (0.0, Some(Hold::Fable)));
+
+        cfg.selection.reserve_general_for_fable = false;
+        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        assert_eq!(c.account.profile, "nearly");
+        assert!((row(&c, "nearly").score - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_reset_default_is_not_applied_at_the_terminal() {
+        let (_dir, cfg, r) = drain_scenario(None);
+
+        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::Terminal);
+        assert_eq!(c.account.profile, "midweek");
+        let nearly = row(&c, "nearly");
+        assert!((nearly.general.unwrap().hours - 1.1).abs() < 1e-9);
+        assert!(nearly.notes.is_empty(), "{nearly:?}");
+
+        let c = drain_pick(&cfg, &reset_default(2), &r, Turn::OneShot);
+        assert_eq!(c.account.profile, "nearly");
+
+        // A profile's own override still moves its reset at the terminal.
+        let own = reset_default(2).overlay(&TuningLayer {
+            accounts: BTreeMap::from([(
+                "nearly".to_string(),
+                AccountLayer {
+                    priority: priority(
+                        None,
+                        Some(WeeklyReset::EarlierBy(SignedDuration::from_hours(2))),
+                    ),
+                    ..AccountLayer::default()
+                },
+            )]),
+            ..TuningLayer::default()
+        });
+        let c = drain_pick(&cfg, &own, &r, Turn::Terminal);
+        assert_eq!(c.account.profile, "nearly");
+        let nearly = row(&c, "nearly");
+        assert_eq!(nearly.general.unwrap().hours, 0.1);
+        assert_eq!(nearly.notes.len(), 1, "{nearly:?}");
+        assert!(
+            !nearly.notes[0].contains("[claude.selection]"),
+            "{nearly:?}"
+        );
+    }
+
+    /// No Fable window and the 5-hour gate at 1. General remainder and real
+    /// reset: `spent` 0.1 points at 1.1 h, `second` 0.4 at 3.1 h, `midweek`
+    /// 4.9 at 28.1 h. Under a 2 h reset default `second` (0.364) beats
+    /// `midweek` (0.188); without it `midweek` (0.174) beats `second` (0.129).
+    fn continuation_scenario() -> (crate::testutil::TempDir, ClaudeConfig, UsageSource) {
+        let names = ["spent", "second", "midweek"];
+        let dir = crate::testutil::TempDir::new("select-continuation");
+        for p in names {
+            dir.write_file(&format!("{p}.token"), "t\n", 0o600);
+        }
+        let cfg = claude_config(dir.path(), &names);
+        let usage = |name: &str, util_g: f64, resets_in_h: f64| ProfileUsage {
+            profile: name.to_string(),
+            auth: AuthState::Ok,
+            stale_reason: None,
+            updated_at: now(),
+            windows: vec![
+                window(FIVE_HOUR, 0.0, 3),
+                UsageWindow {
+                    key: "seven_day".to_string(),
+                    utilization: util_g,
+                    resets_at: Some(
+                        now()
+                            .checked_add(SignedDuration::from_secs_f64(resets_in_h * 3600.0))
+                            .unwrap(),
+                    ),
+                },
+            ],
+        };
+        let r = reported(vec![
+            usage("spent", 99.9, 1.1),
+            usage("second", 99.6, 3.1),
+            usage("midweek", 95.1, 28.1),
+        ]);
+        (dir, cfg, r)
+    }
+
+    #[test]
+    fn a_limit_continuation_is_chosen_without_the_reset_default() {
+        let (_dir, cfg, r) = continuation_scenario();
+        let pick = |tuning: &Tuning, turn: Turn| {
+            pick_read(
+                &cfg,
+                tuning,
+                OPUS,
+                &r,
+                &["spent"],
+                Accounts::default(),
+                turn,
+            )
+            .0
+            .unwrap()
+        };
+
+        let c = pick(&reset_default(2), Turn::OneShot);
+        assert_eq!(c.account.profile, "second");
+        let second = row(&c, "second");
+        assert!((second.score - 0.4 / 1.1).abs() < 1e-9, "{second:?}");
+        assert_eq!(second.notes.len(), 1, "{second:?}");
+        assert!(
+            second.notes[0].ends_with("([claude.selection] weekly_reset_earlier_h)"),
+            "{second:?}"
+        );
+
+        let c = pick(&reset_default(2), Turn::Continuation);
+        assert_eq!(c.account.profile, "midweek");
+        assert!((row(&c, "midweek").score - 4.9 / 28.1).abs() < 1e-9);
+        let second = row(&c, "second");
+        assert!((second.general.unwrap().hours - 3.1).abs() < 1e-9);
+        assert!(second.notes.is_empty(), "{second:?}");
+
+        // A profile's own override still moves its reset for a continuation.
+        let own = reset_default(2).overlay(&TuningLayer {
+            accounts: BTreeMap::from([(
+                "second".to_string(),
+                AccountLayer {
+                    priority: priority(
+                        None,
+                        Some(WeeklyReset::EarlierBy(SignedDuration::from_hours(2))),
+                    ),
+                    ..AccountLayer::default()
+                },
+            )]),
+            ..TuningLayer::default()
+        });
+        let c = pick(&own, Turn::Continuation);
+        assert_eq!(c.account.profile, "second");
+        let second = row(&c, "second");
+        assert!((second.general.unwrap().hours - 1.1).abs() < 1e-9);
+        assert_eq!(second.notes.len(), 1, "{second:?}");
+        assert!(
+            !second.notes[0].contains("[claude.selection]"),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn a_limit_continuation_considers_keys_and_a_terminal_turn_does_not() {
+        let dir = crate::testutil::TempDir::new("select-key-turns");
+        let cfg = keyed(&dir, &["a"]);
+        let usage = reported(vec![spent("a")]);
+        let views = all_at(&cfg, 10.0);
+        let pick = |turn: Turn| {
+            let read = Accounts {
+                keys: views.clone(),
+                flags: BTreeMap::new(),
+            };
+            pick_read(&cfg, &tun(), OPUS, &usage, &[], read, turn)
+                .0
+                .unwrap()
+        };
+
+        let one_shot = pick(Turn::OneShot);
+        took_key(&one_shot, "team");
+        let continuation = pick(Turn::Continuation);
+        took_key(&continuation, "team");
+        assert_eq!(continuation.keys, one_shot.keys);
+
+        let terminal = pick(Turn::Terminal);
+        assert_eq!(terminal.account.profile, "a");
+        assert_eq!(terminal.keys, KeyDecision::Ineligible);
+        let rows = key_rows(&cfg, &tun(), OPUS, &terminal, &views);
+        assert_eq!(
+            rows[0].why_not.as_deref(),
+            Some("keys are not eligible for this turn")
+        );
+    }
+
     #[test]
     fn keys_are_tried_by_weight_then_name() {
         let dir = crate::testutil::TempDir::new("select-key-weight");
@@ -2737,7 +3064,7 @@ mod tests {
             now,
             usage,
             exclude,
-            Keys { eligible: true },
+            Turn::OneShot,
             &no_accounts,
         )
     }
@@ -3005,7 +3332,7 @@ mod tests {
             keys: views,
             flags: BTreeMap::new(),
         };
-        pick_read(cfg, &tun(), model, usage, exclude, read, eligible)
+        pick_read(cfg, &tun(), model, usage, exclude, read, turn_of(eligible))
     }
 
     fn pick_tuned(
@@ -3021,7 +3348,15 @@ mod tests {
             keys: views,
             flags: BTreeMap::new(),
         };
-        pick_read(cfg, tuning, model, usage, exclude, read, eligible)
+        pick_read(cfg, tuning, model, usage, exclude, read, turn_of(eligible))
+    }
+
+    fn turn_of(eligible: bool) -> Turn {
+        if eligible {
+            Turn::OneShot
+        } else {
+            Turn::Terminal
+        }
     }
 
     fn pick_read(
@@ -3031,7 +3366,7 @@ mod tests {
         usage: &UsageSource,
         exclude: &[&str],
         read: Accounts,
-        eligible: bool,
+        turn: Turn,
     ) -> (Result<Choice>, usize) {
         let calls = std::cell::Cell::new(0);
         let accounts = || {
@@ -3046,7 +3381,7 @@ mod tests {
             now(),
             usage,
             &names(exclude),
-            Keys { eligible },
+            turn,
             &accounts,
         );
         (choice, calls.get())
@@ -3444,7 +3779,7 @@ mod tests {
             &usage,
             &[],
             read_of(views, flags),
-            eligible,
+            turn_of(eligible),
         );
         (choice.unwrap(), calls)
     }

@@ -617,17 +617,22 @@ impl ClaudeConfig {
                 },
             );
         }
+        let weekly_reset_earlier = sel
+            .weekly_reset_earlier_h
+            .map(|h| earlier_by("[claude.selection]", h))
+            .transpose()?;
         Ok(TuningLayer {
             five_hour_floor_pct: Some(sel.five_hour_floor_pct),
             five_hour_knee_pct: Some(sel.five_hour_knee_pct),
+            weekly_reset_earlier,
             accounts,
         })
     }
 }
 
-/// Knobs for the account scorer. The 5-hour floor and knee and the
-/// `profile` tables are private: they are read into [`Config::tuning`] at
-/// load, and selection reads only that.
+/// Knobs for the account scorer. The 5-hour floor and knee, the global
+/// `weekly_reset_earlier_h` and the `profile` tables are private: they are
+/// read into [`Config::tuning`] at load, and selection reads only that.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SelectionConfig {
@@ -652,6 +657,9 @@ pub struct SelectionConfig {
     pub interactive_reserve_pct: f64,
     pub mqtt_quiesce_ms: u64,
     pub mqtt_timeout_ms: u64,
+    /// The weekly-reset offset, in hours, for every profile whose own tables
+    /// set no weekly-reset override.
+    weekly_reset_earlier_h: Option<f64>,
     /// `[claude.selection.profile.<name>]`: per-profile overrides of the
     /// 5-hour floor and knee, and the profile's priority knobs.
     profile: BTreeMap<String, ProfileSelection>,
@@ -714,14 +722,16 @@ fn weekly_reset(
             anyhow::bail!("{table} sets both weekly_reset_at and weekly_reset_earlier_h; set one")
         }
         (Some(t), None) => Ok(Some(WeeklyReset::At(t.timestamp(table)?))),
-        (None, Some(h)) => {
-            tuning::check_earlier_h(h).map_err(|e| anyhow::anyhow!("{table} {e}"))?;
-            Ok(Some(WeeklyReset::EarlierBy(
-                jiff::SignedDuration::from_secs_f64(h * 3600.0),
-            )))
-        }
+        (None, Some(h)) => Ok(Some(WeeklyReset::EarlierBy(earlier_by(table, h)?))),
         (None, None) => Ok(None),
     }
+}
+
+/// `table`'s `weekly_reset_earlier_h` of `h` hours as a duration, refused
+/// unless it is a valid offset.
+fn earlier_by(table: &str, h: f64) -> Result<jiff::SignedDuration> {
+    tuning::check_earlier_h(h).map_err(|e| anyhow::anyhow!("{table} {e}"))?;
+    Ok(jiff::SignedDuration::from_secs_f64(h * 3600.0))
 }
 
 /// `table`'s weight, refused unless it is a finite number above 0.
@@ -740,7 +750,7 @@ impl Default for SelectionConfig {
     fn default() -> Self {
         use crate::tuning::{FIVE_HOUR_FLOOR_PCT, FIVE_HOUR_KNEE_PCT};
         /// Floor on hours-until-reset, so an imminent reset cannot explode a rate.
-        const MIN_TIME_LEFT_H: f64 = 1.0;
+        const MIN_TIME_LEFT_H: f64 = 0.1;
         /// Snapshots older than this are not trusted.
         const STALE_GRACE_S: u64 = 3600;
         /// 1% of the Fable bucket costs this many % of the general bucket.
@@ -764,6 +774,7 @@ impl Default for SelectionConfig {
             interactive_reserve_pct: INTERACTIVE_RESERVE_PCT,
             mqtt_quiesce_ms: MQTT_QUIESCE_MS,
             mqtt_timeout_ms: MQTT_TIMEOUT_MS,
+            weekly_reset_earlier_h: None,
             profile: BTreeMap::new(),
         }
     }
@@ -1587,6 +1598,7 @@ pub fn env_value(env: &dyn EnvSource, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tuning::ResetSource;
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -1898,10 +1910,10 @@ effort = "low"
         let fable = c.tuning.priority("personal", "claude-fable-5-1[1m]");
         assert_eq!((fable.weight, fable.weight_rule), (3.0, Some(0)));
         assert_eq!(
-            (fable.weekly_reset, fable.reset_rule),
+            (fable.weekly_reset, fable.reset_source),
             (
                 Some(WeeklyReset::At("2026-11-14T08:00:00Z".parse().unwrap())),
-                Some(0)
+                ResetSource::Rule(0)
             )
         );
         assert_eq!(
@@ -3078,6 +3090,55 @@ box_ro = [\"{entry}\"]
             let err = format!("{:#}", site_cfg(&text).unwrap_err());
             assert!(err.contains(want), "{text} gave {err}");
         }
+    }
+
+    #[test]
+    fn the_global_weekly_reset_default_reads_into_tuning_and_refuses_bad_values() {
+        assert_eq!(SelectionConfig::default().min_time_left_h, 0.1);
+        assert_eq!(site_cfg("").unwrap().tuning.weekly_reset_earlier, None);
+
+        let c = site_cfg(
+            "[claude]\nprofiles = [\"p\", \"q\"]\n\n\
+             [claude.selection]\nweekly_reset_earlier_h = 2.0\n\n\
+             [claude.selection.profile.q]\nweekly_reset_earlier_h = 0.0\n",
+        )
+        .unwrap();
+        let p = c.tuning.priority("p", "m");
+        assert_eq!(
+            (p.weekly_reset, p.reset_source),
+            (
+                Some(WeeklyReset::EarlierBy(jiff::SignedDuration::from_hours(2))),
+                ResetSource::Default
+            )
+        );
+        let q = c.tuning.priority("q", "m");
+        assert_eq!(
+            (q.weekly_reset, q.reset_source),
+            (
+                Some(WeeklyReset::EarlierBy(jiff::SignedDuration::ZERO)),
+                ResetSource::Account
+            )
+        );
+
+        for (v, got) in [("168.0", "168"), ("-1.0", "-1"), ("nan", "NaN")] {
+            let err = site_cfg(&format!(
+                "[claude.selection]\nweekly_reset_earlier_h = {v}\n"
+            ))
+            .unwrap_err()
+            .root_cause()
+            .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "[claude.selection] weekly_reset_earlier_h must be a finite number, at least 0 and below 168 (got {got})"
+                )
+            );
+        }
+        let err = format!(
+            "{:#}",
+            site_cfg("[claude.selection]\nweekly_reset_at = 2026-11-14T08:00:00Z\n").unwrap_err()
+        );
+        assert!(err.contains("unknown field"), "{err}");
     }
 
     #[test]

@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- **Changed: accounts near their weekly reset now get spent down to the
+  last fraction of a percent.** Selection favours an account by its
+  remaining quota divided by the hours until its weekly reset, and that
+  divisor had a floor of one hour (`[claude.selection] min_time_left_h`).
+  The floor now defaults to 0.1 h, so in its last hour an account's pull
+  grows up to tenfold and a small remainder such as 0.1% can win a turn
+  instead of resetting unused. This also reaches `ccc launch`: a launch
+  can land on an account in its last hour, is not moved elsewhere when it
+  hits the limit, and `ccc launch --resume <id>` may pick the same account
+  again until the usage snapshot reads 100%; add `--profile <other>` to
+  move it. Set `min_time_left_h = 1.0` to restore the old behaviour.
+- **New: `[claude.selection] weekly_reset_earlier_h`, one weekly-reset
+  offset for every account.** Until now the "treat the weekly reset as
+  this many hours earlier" knob could only be set per profile. Set
+  globally, it applies to every profile that sets none of its own (a
+  profile opts out with `weekly_reset_earlier_h = 0`). Together with the
+  new floor, the single line
+
+  ```toml
+  [claude.selection]
+  weekly_reset_earlier_h = 2
+  ```
+
+  makes each account the clear pick for one-shot turns in its last two
+  hours while it has quota, so it is drained before it resets. Things to
+  know:
+  - The cost: turns running on the account when it runs out are refused
+    and continued once on another account. That continuation, and every
+    `ccc launch`, are chosen without the global offset, so they are not
+    drawn to a second draining account.
+  - With the Fable reserve on (`reserve_general_for_fable = true`, the
+    default), a nearly spent account usually has no general quota left
+    over for non-Fable turns, so only Fable turns drain it.
+  - `ccc which` marks a reset moved by this setting with
+    `([claude.selection] weekly_reset_earlier_h)`.
+
 ## 0.11.0 — 2026-12-09
 
 - **New: an API key can take chosen models ahead of subscription quota, at

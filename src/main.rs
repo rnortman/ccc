@@ -709,7 +709,7 @@ fn which_with(
                 ctx.now,
                 &source,
                 &[],
-                select::Keys { eligible: true },
+                select::Turn::OneShot,
                 &accounts,
             )?)
         }

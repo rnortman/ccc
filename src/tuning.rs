@@ -1,6 +1,7 @@
 //! Account-tuning knobs as data, independent of where they were read: the
-//! 5-hour floor and knee, and each account's priority weight and weekly-reset
-//! override with their per-model rules.
+//! 5-hour floor and knee, each account's priority weight and weekly-reset
+//! override with their per-model rules, and the weekly-reset offset that
+//! applies to every account whose own knobs set no override.
 //!
 //! A source of knobs produces a [`TuningLayer`], every field optional, whose
 //! values it has checked with this module's value checks. Layers are applied
@@ -136,6 +137,9 @@ pub struct AccountLayer {
 pub struct TuningLayer {
     pub five_hour_floor_pct: Option<f64>,
     pub five_hour_knee_pct: Option<f64>,
+    /// The weekly-reset offset for every account whose own knobs set no
+    /// override.
+    pub weekly_reset_earlier: Option<SignedDuration>,
     pub accounts: BTreeMap<String, AccountLayer>,
 }
 
@@ -144,6 +148,9 @@ pub struct TuningLayer {
 pub struct Tuning {
     pub five_hour_floor_pct: f64,
     pub five_hour_knee_pct: f64,
+    /// The weekly-reset offset for every account whose own knobs set no
+    /// override; `None`: no such default.
+    pub weekly_reset_earlier: Option<SignedDuration>,
     pub accounts: BTreeMap<String, AccountLayer>,
 }
 
@@ -152,6 +159,7 @@ impl Default for Tuning {
         Tuning {
             five_hour_floor_pct: FIVE_HOUR_FLOOR_PCT,
             five_hour_knee_pct: FIVE_HOUR_KNEE_PCT,
+            weekly_reset_earlier: None,
             accounts: BTreeMap::new(),
         }
     }
@@ -162,10 +170,23 @@ impl Default for Tuning {
 pub struct AccountPriority {
     pub weight: f64,
     pub weekly_reset: Option<WeeklyReset>,
-    /// The 0-based `by_model` rule each value came from; `None` for the
+    /// The 0-based `by_model` rule the weight came from; `None` for the
     /// account level or the default.
     pub weight_rule: Option<usize>,
-    pub reset_rule: Option<usize>,
+    /// Where `weekly_reset` came from; [`ResetSource::Account`] when it is
+    /// `None`.
+    pub reset_source: ResetSource,
+}
+
+/// Where an account's weekly-reset override came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetSource {
+    /// The account's own table.
+    Account,
+    /// The account's 0-based `by_model` rule.
+    Rule(usize),
+    /// [`Tuning::weekly_reset_earlier`].
+    Default,
 }
 
 /// `weight <w>`, with the rule it came from, when the weight is not 1.
@@ -177,6 +198,17 @@ pub fn weight_note(weight: f64, rule: Option<usize>) -> Option<String> {
 /// value that came from a rule; empty otherwise.
 pub fn rule_suffix(rule: Option<usize>) -> String {
     rule.map_or(String::new(), |i| format!(" (by_model rule {})", i + 1))
+}
+
+/// The suffix naming where a weekly-reset override came from: the rule as
+/// [`rule_suffix`] gives it, the global key for the default, empty for the
+/// account's own table.
+pub fn reset_suffix(source: ResetSource) -> String {
+    match source {
+        ResetSource::Account => String::new(),
+        ResetSource::Rule(i) => rule_suffix(Some(i)),
+        ResetSource::Default => " ([claude.selection] weekly_reset_earlier_h)".to_string(),
+    }
 }
 
 /// A resolved 5-hour floor/knee pair the gate cannot use.
@@ -204,6 +236,9 @@ impl Tuning {
         }
         if let Some(v) = layer.five_hour_knee_pct {
             out.five_hour_knee_pct = v;
+        }
+        if layer.weekly_reset_earlier.is_some() {
+            out.weekly_reset_earlier = layer.weekly_reset_earlier;
         }
         for (name, over) in &layer.accounts {
             let acc = out.accounts.entry(name.clone()).or_default();
@@ -246,36 +281,23 @@ impl Tuning {
 
     /// `account`'s weight and weekly-reset override for `model`, each from
     /// the first `by_model` rule matching `model` if that rule sets it, else
-    /// from the account level, else weight 1 and no override. Later rules are
-    /// never consulted.
+    /// from the account level, else the default: weight 1, and for the
+    /// override [`Self::weekly_reset_earlier`] when set, else none. Later
+    /// rules are never consulted.
     pub fn priority(&self, account: &str, model: &str) -> AccountPriority {
         let mut out = AccountPriority {
             weight: 1.0,
             weekly_reset: None,
             weight_rule: None,
-            reset_rule: None,
+            reset_source: ResetSource::Account,
         };
-        let Some(acc) = self.accounts.get(account) else {
-            return out;
-        };
-        let rule = acc
-            .by_model
-            .iter()
-            .flatten()
-            .enumerate()
-            .find(|(_, r)| any_match(&r.models, model));
-        if let Some(w) = acc.priority.weight {
-            out.weight = w;
+        if let Some(acc) = self.accounts.get(account) {
+            acc_priority(acc, model, &mut out);
         }
-        out.weekly_reset = acc.priority.weekly_reset;
-        if let Some((i, rule)) = rule {
-            if let Some(w) = rule.priority.weight {
-                out.weight = w;
-                out.weight_rule = Some(i);
-            }
-            if let Some(r) = rule.priority.weekly_reset {
-                out.weekly_reset = Some(r);
-                out.reset_rule = Some(i);
+        if out.weekly_reset.is_none() {
+            if let Some(d) = self.weekly_reset_earlier {
+                out.weekly_reset = Some(WeeklyReset::EarlierBy(d));
+                out.reset_source = ResetSource::Default;
             }
         }
         out
@@ -315,6 +337,32 @@ impl Tuning {
             }
         }
         Ok(())
+    }
+}
+
+/// `acc`'s own weight and weekly-reset override for `model` into `out`: the
+/// first `by_model` rule matching `model` for each value it sets, else the
+/// account level.
+fn acc_priority(acc: &AccountLayer, model: &str, out: &mut AccountPriority) {
+    let rule = acc
+        .by_model
+        .iter()
+        .flatten()
+        .enumerate()
+        .find(|(_, r)| any_match(&r.models, model));
+    if let Some(w) = acc.priority.weight {
+        out.weight = w;
+    }
+    out.weekly_reset = acc.priority.weekly_reset;
+    if let Some((i, rule)) = rule {
+        if let Some(w) = rule.priority.weight {
+            out.weight = w;
+            out.weight_rule = Some(i);
+        }
+        if let Some(r) = rule.priority.weekly_reset {
+            out.weekly_reset = Some(r);
+            out.reset_source = ResetSource::Rule(i);
+        }
     }
 }
 
@@ -494,7 +542,7 @@ mod tests {
                 weight: 1.5,
                 weekly_reset: Some(early),
                 weight_rule: None,
-                reset_rule: None,
+                reset_source: ResetSource::Account,
             }
         );
         // The first rule sets only a weight; the reset falls to the account.
@@ -504,7 +552,7 @@ mod tests {
                 weight: 0.5,
                 weekly_reset: Some(early),
                 weight_rule: Some(0),
-                reset_rule: None,
+                reset_source: ResetSource::Account,
             }
         );
         // Case-insensitive glob; the unset weight falls to the account level,
@@ -515,7 +563,7 @@ mod tests {
                 weight: 1.5,
                 weekly_reset: Some(at),
                 weight_rule: None,
-                reset_rule: Some(1),
+                reset_source: ResetSource::Rule(1),
             }
         );
         // An unknown account: the defaults.
@@ -525,9 +573,106 @@ mod tests {
                 weight: 1.0,
                 weekly_reset: None,
                 weight_rule: None,
-                reset_rule: None,
+                reset_source: ResetSource::Account,
             }
         );
+    }
+
+    #[test]
+    fn priority_falls_back_to_the_global_reset_default_last() {
+        let default = WeeklyReset::EarlierBy(hours(2));
+        let with_default = |t: Tuning| Tuning {
+            weekly_reset_earlier: Some(hours(2)),
+            ..t
+        };
+        let from_default = |weight: f64, weight_rule: Option<usize>| AccountPriority {
+            weight,
+            weekly_reset: Some(default),
+            weight_rule,
+            reset_source: ResetSource::Default,
+        };
+
+        // An account with no layer entry.
+        let t = with_default(Tuning::default());
+        assert_eq!(t.priority("none", "m"), from_default(1.0, None));
+
+        // An account whose layer sets only a weight, at both levels.
+        let t = with_default(with_account(
+            "w",
+            AccountLayer {
+                priority: weight(2.0),
+                by_model: Some(vec![rule(&["*opus*"], weight(3.0))]),
+                ..AccountLayer::default()
+            },
+        ));
+        assert_eq!(t.priority("w", "sonnet"), from_default(2.0, None));
+        assert_eq!(t.priority("w", "opus"), from_default(3.0, Some(0)));
+
+        // Each level that sets an override wins over the default, the
+        // zero offset included.
+        let at = WeeklyReset::At(ts("2026-11-14T08:00:00Z"));
+        for own in [
+            WeeklyReset::EarlierBy(hours(10)),
+            at,
+            WeeklyReset::EarlierBy(hours(0)),
+        ] {
+            let t = with_default(with_account(
+                "p",
+                AccountLayer {
+                    priority: Priority {
+                        weight: None,
+                        weekly_reset: Some(own),
+                    },
+                    ..AccountLayer::default()
+                },
+            ));
+            let p = t.priority("p", "m");
+            assert_eq!(
+                (p.weekly_reset, p.reset_source),
+                (Some(own), ResetSource::Account)
+            );
+        }
+        let t = with_default(with_account(
+            "r",
+            AccountLayer {
+                by_model: Some(vec![rule(
+                    &["*fable*"],
+                    Priority {
+                        weight: None,
+                        weekly_reset: Some(at),
+                    },
+                )]),
+                ..AccountLayer::default()
+            },
+        ));
+        assert_eq!(
+            t.priority("r", "fable"),
+            AccountPriority {
+                weight: 1.0,
+                weekly_reset: Some(at),
+                weight_rule: None,
+                reset_source: ResetSource::Rule(0),
+            }
+        );
+        assert_eq!(t.priority("r", "opus"), from_default(1.0, None));
+    }
+
+    #[test]
+    fn overlay_carries_the_global_reset_default() {
+        let base = Tuning::default();
+        assert_eq!(base.weekly_reset_earlier, None);
+        let set = base.overlay(&TuningLayer {
+            weekly_reset_earlier: Some(hours(2)),
+            ..TuningLayer::default()
+        });
+        assert_eq!(set.weekly_reset_earlier, Some(hours(2)));
+        // A layer silent on it keeps it.
+        assert_eq!(set.overlay(&TuningLayer::default()), set);
+        let over = set.overlay(&TuningLayer {
+            weekly_reset_earlier: Some(hours(1)),
+            ..TuningLayer::default()
+        });
+        assert_eq!(over.weekly_reset_earlier, Some(hours(1)));
     }
 
     #[test]
@@ -631,6 +776,7 @@ mod tests {
         let base = Tuning::default().overlay(&TuningLayer {
             five_hour_floor_pct: Some(2.0),
             five_hour_knee_pct: Some(20.0),
+            weekly_reset_earlier: None,
             accounts: BTreeMap::from([
                 (
                     "a".to_string(),

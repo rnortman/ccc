@@ -46,8 +46,9 @@ pub struct Ctx<'a> {
     pub now: Timestamp,
     pub usage: &'a (dyn Fn() -> UsageSource + Sync),
     pub accounts: &'a (dyn Fn() -> Accounts + Sync),
-    /// False at the terminal: selection never considers an API key there.
-    api_keys_eligible: bool,
+    /// True for a turn at the terminal: selection considers no API key there
+    /// and leaves out the global weekly-reset default.
+    at_terminal: bool,
     pub bus: &'a dyn Bus,
     live: &'a Live,
     pub audit: &'a Recorder,
@@ -55,7 +56,8 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    /// This context for a turn at the terminal, where no API key is selected.
+    /// This context for a turn at the terminal, where no API key is selected
+    /// and the global weekly-reset default is not applied.
     fn at_terminal(&self) -> Ctx<'a> {
         Ctx {
             cfg: self.cfg,
@@ -63,7 +65,7 @@ impl<'a> Ctx<'a> {
             now: self.now,
             usage: self.usage,
             accounts: self.accounts,
-            api_keys_eligible: false,
+            at_terminal: true,
             bus: self.bus,
             live: self.live,
             audit: self.audit,
@@ -71,9 +73,12 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn keys(&self) -> crate::select::Keys {
-        crate::select::Keys {
-            eligible: self.api_keys_eligible,
+    /// The kind of turn a fresh selection under this context is for.
+    fn turn(&self) -> crate::select::Turn {
+        if self.at_terminal {
+            crate::select::Turn::Terminal
+        } else {
+            crate::select::Turn::OneShot
         }
     }
 
@@ -582,7 +587,8 @@ const AMBIENT: &str = "the ambient login";
 /// record's warnings — or why it did not run: the caller's `no_retry`
 /// reason, no session id, no other profile winning selection outright (none
 /// credentialed, or only a fallback to configured order), or a continuation
-/// that could not start.
+/// that could not start. The continuation is chosen without the global
+/// weekly-reset default, because it is not continued again.
 fn retry_on_limit(
     ctx: &Ctx,
     r: &Resolved,
@@ -626,7 +632,7 @@ fn retry_on_limit(
         ctx.now,
         &(ctx.usage)(),
         &[limited.to_string()],
-        ctx.keys(),
+        crate::select::Turn::Continuation,
         ctx.accounts,
     ) else {
         return declined(NO_OTHER_PROFILE);
@@ -908,7 +914,7 @@ where
         now,
         usage: &usage,
         accounts: &accounts,
-        api_keys_eligible: true,
+        at_terminal: false,
         bus: &*bus,
         live: &live,
         audit: &recorder,
@@ -2856,7 +2862,7 @@ fn select_account(ctx: &Ctx, r: &Resolved, source: &UsageSource) -> Result<Selec
         ctx.now,
         source,
         &[],
-        ctx.keys(),
+        ctx.turn(),
         ctx.accounts,
     )?;
     Ok(selected(choice))
@@ -3238,7 +3244,7 @@ mod tests {
                 now: self.now,
                 usage,
                 accounts,
-                api_keys_eligible: true,
+                at_terminal: false,
                 bus: &crate::bus::NoBus,
                 live: &OFF,
                 audit: &self.audit,
@@ -7740,6 +7746,65 @@ mod tests {
                 (inv.clone(), Some("team05".to_string())),
                 (inv, Some("team04".to_string())),
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_limit_continuation_is_not_drawn_to_a_second_draining_account() {
+        use crate::tuning::{Tuning, TuningLayer};
+        let _lock = test_io_lock();
+        let mut f = Fixture::new("run-limited-drain");
+        let names = ["spent", "second", "midweek"];
+        f.cfg.claude.profiles = names.iter().map(|p| p.to_string()).collect();
+        for p in names {
+            f.token(p);
+        }
+        f.cfg.tuning = Tuning::default().overlay(&TuningLayer {
+            weekly_reset_earlier: Some(SignedDuration::from_hours(2)),
+            ..TuningLayer::default()
+        });
+        claude_turns(
+            &mut f,
+            &[limited_turn("9f22dd1b-aaaa"), OK_RESULT.to_string()],
+        );
+        // General remainder 0.1 at 1.1 h, 0.4 at 3.1 h and 4.9 at 28.1 h.
+        // With the 2 h default: 1.000, 0.364, 0.188; without it 0.129 and
+        // 0.174 for the last two.
+        let now = f.now;
+        let usage = move || {
+            let drain = |name: &str, util_g: f64, resets_in_h: f64| {
+                let mut s = snapshot(now, name, 0.0, util_g);
+                s.windows[1].resets_at = now
+                    .checked_add(SignedDuration::from_secs_f64(resets_in_h * 3600.0))
+                    .ok();
+                s
+            };
+            report(vec![
+                drain("spent", 99.9, 1.1),
+                drain("second", 99.6, 3.1),
+                drain("midweek", 95.1, 28.1),
+            ])
+        };
+
+        let (completion, _) = limited_run(&f, &usage, None);
+        assert_eq!(completion, 0);
+        let inv = f.audit.lineage().invocation_id.clone();
+        assert_eq!(
+            spawned_profiles(&f),
+            vec![
+                (inv.clone(), Some("spent".to_string())),
+                (inv, Some("midweek".to_string())),
+            ]
+        );
+        assert!(
+            completion
+                .end
+                .warnings
+                .iter()
+                .any(|w| w.contains("spent hit a usage limit") && w.contains("on midweek")),
+            "{:?}",
+            completion.end.warnings
         );
     }
 
