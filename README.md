@@ -193,6 +193,8 @@ model: claude-opus-5-5[1M]        # Claude model, passed to --model verbatim
 effort: low                       # Claude --effort; optional
 cache_ttl: 5m                     # Claude prompt-cache TTL, 5m | 1h; optional
 tools: Read, Grep, Glob, Bash     # Claude tool list; optional
+disallowed_tools: Agent, RemoteTrigger   # Claude tools denied at launch; optional
+allowed_mcp_servers: forgejo   # Claude MCP servers allowed to load; optional
 harness: claude, codex            # allowed harnesses; first is the preference
 # harness: [claude, codex]         # YAML-list form is equivalent
 codex_model: gpt-5.6-terra
@@ -215,6 +217,36 @@ Overlays have no frontmatter: a leading `---` is rejected, and keys belong in
 the base `<type>.md`.
 Agent type names ending in `.claude` or `.codex` are reserved for these
 overlays; a definition whose type name ends in one is refused.
+
+`disallowed_tools` is Claude only: ccc passes it to Claude Code as one
+`--disallowed-tools=<entries joined by commas>` argument, on every run,
+resume, fork and launch. It applies with or without `tools`. Entries are
+built-in tool names (`Agent`, `RemoteTrigger`) or MCP patterns: `mcp__*`
+(every MCP tool), `mcp__<server>` or `mcp__<server>__*` (one server's tools),
+`mcp__<server>__<tool>` (one tool). ccc does not check the names, and Claude
+Code ignores a name it does not have, so a misspelt entry denies nothing. A
+list entry containing a comma is refused. An operator's own
+`--disallowed-tools=<list>` in `[claude] extra_args` adds to the list. Write
+it as that one `=` element: the flag is variadic, so in the two-element form
+a following positional argument, such as a `ccc launch` passthrough prompt
+after `--`, is taken as more entries.
+
+`allowed_mcp_servers` is Claude only: ccc passes it to Claude Code as
+`allowedMcpServers` in the JSON of ccc's `--settings`, one `serverName` entry
+per name, in order. Absent, every configured MCP server loads; `[]` (or `""`)
+loads none. Entries are configured server names: letters, digits, hyphens and
+underscores, anything else refused. Some servers skip Claude Code's
+allowlist check and load whatever the list says (Claude Code's managed-MCP
+docs, "Servers that skip the allowlist check"); `disallowed_tools: mcp__*`
+removes their tools too. A claude.ai connector cannot be named, so it is
+dropped whenever the key is set, `[]` included. An `allowedMcpServers` in
+the operator's own Claude settings files broadens the list. A `--settings`
+in `[claude] extra_args`, or passed through after `--` on `ccc launch`,
+replaces ccc's, and with it this list (and, on a launch, ccc's Stop hook).
+
+ccc records both keys with the session: a resume or fork uses the lists its
+record holds, not the definition's current ones. Neither key reaches Codex
+or Goose, and both are accepted whatever `harness` lists.
 
 A Goose agent names `goose` in `harness` and adds three keys:
 
@@ -1778,7 +1810,8 @@ Claude `Stop` or Goose plugin callbacks, and records the session so `ccc resume`
 `(resumes <inv>)` — `(forks <inv>)` for a fork — naming the invocation that
 created it, or `(session created outside this trace)` when none in the trace
 did. A user Codex notify is replaced; a later
-passthrough Claude `--settings` replaces the injected hook. The hidden
+passthrough Claude `--settings` replaces the injected hook and the
+definition's `allowed_mcp_servers`. The hidden
 `ccc hook` command is internal. No transcript file is parsed.
 
 Audit writers hold the per-file lock through the end seek, tail check, complete

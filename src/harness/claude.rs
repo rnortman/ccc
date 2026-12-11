@@ -379,6 +379,32 @@ fn agents_json(agent: &str, r: &Resolved) -> String {
     json!({ agent: entry }).to_string()
 }
 
+/// ccc's one `--settings` object: the Stop hook on an interactive launch, and
+/// `allowedMcpServers` whenever the agent names its MCP servers. `None` when
+/// there is neither.
+fn settings_json(r: &Resolved, c: &Common) -> Option<String> {
+    let mut settings = serde_json::Map::new();
+    if let Io::Interactive { self_exe } = &c.mode.io {
+        let command = format!(
+            "{} hook {}",
+            shell_quote(&self_exe.to_string_lossy()),
+            HookKind::ClaudeStop
+        );
+        settings.insert(
+            "hooks".into(),
+            json!({ "Stop": [{ "hooks": [{ "type": "command", "command": command }] }] }),
+        );
+    }
+    if let Some(servers) = &r.allowed_mcp_servers {
+        let entries: Vec<_> = servers
+            .iter()
+            .map(|name| json!({ "serverName": name }))
+            .collect();
+        settings.insert("allowedMcpServers".into(), json!(entries));
+    }
+    (!settings.is_empty()).then(|| serde_json::Value::Object(settings).to_string())
+}
+
 /// Builds the argv, environment and stdin for one Claude invocation.
 fn build(r: &Resolved, c: &Common, d: &ClaudeDriver) -> Result<Invocation> {
     let agents = match &r.agent {
@@ -407,6 +433,11 @@ fn build(r: &Resolved, c: &Common, d: &ClaudeDriver) -> Result<Invocation> {
         args.push("--agent".into());
         args.push(agent.clone());
     }
+    // One `=` element: the flag is variadic and would swallow a following
+    // positional argument.
+    if let Some(denied) = &r.disallowed_tools {
+        args.push(format!("--disallowed-tools={}", denied.join(",")));
+    }
     if c.mode.origin == Origin::Fresh {
         if let Some(id) = &c.preset_session_id {
             args.push("--session-id".into());
@@ -425,16 +456,7 @@ fn build(r: &Resolved, c: &Common, d: &ClaudeDriver) -> Result<Invocation> {
             args.push("--fork-session".into());
         }
     }
-    if let Io::Interactive { self_exe } = &c.mode.io {
-        let command = format!(
-            "{} hook {}",
-            shell_quote(&self_exe.to_string_lossy()),
-            HookKind::ClaudeStop
-        );
-        let settings = serde_json::json!({
-            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": command }] }] }
-        })
-        .to_string();
+    if let Some(settings) = settings_json(r, c) {
         args.push("--settings".into());
         args.push(settings);
     }
@@ -703,6 +725,8 @@ mod tests {
             model: "claude-haiku-4-5[1m]".into(),
             effort: Some(Effort::Low),
             tools: Some(vec!["Read".into(), "Grep".into()]),
+            disallowed_tools: Some(vec!["Agent".into(), "RemoteTrigger".into()]),
+            allowed_mcp_servers: None,
             sandbox: Sandbox::ReadOnly,
             body: "You are an explorer.\nCite \"files\".".into(),
             goose: None,
@@ -941,6 +965,18 @@ mod tests {
                     assert_eq!(at("--fork-session"), at("--resume").map(|p| p + 2));
                 }
                 assert_eq!(i.has_arg("--settings"), !is_one_shot, "{mode:?}");
+                let deny = "--disallowed-tools=Agent,RemoteTrigger";
+                assert_eq!(
+                    i.args
+                        .iter()
+                        .filter(|a| a.starts_with("--disallowed-tools"))
+                        .count(),
+                    1,
+                    "{mode:?}"
+                );
+                let deny_at = at(deny).unwrap_or_else(|| panic!("{mode:?}: {:?}", i.args));
+                assert!(at("--agent").is_some_and(|p| p < deny_at), "{mode:?}");
+                assert!(deny_at < at("--extra").unwrap(), "{mode:?}");
                 assert_eq!(i.args.last().map(String::as_str), Some("--extra"));
                 let expected: &[&str] = if is_one_shot { &["0"] } else { &[] };
                 assert_eq!(i.env_values(BG_WAIT_CEILING_VAR), expected, "{mode:?}");
@@ -1167,6 +1203,71 @@ mod tests {
         let agents: serde_json::Value =
             serde_json::from_str(i.value_of("--agents").unwrap()).unwrap();
         assert!(agents["explorer"].get("tools").is_none());
+        assert!(agents["explorer"].get("disallowedTools").is_none());
+
+        r.disallowed_tools = None;
+        let i = driver(&e).build(&r, &common(run_mode())).unwrap();
+        assert!(
+            !i.args.iter().any(|a| a.starts_with("--disallowed-tools")),
+            "{:?}",
+            i.args
+        );
+        assert!(!i.has_arg("--settings"));
+    }
+
+    #[test]
+    fn allowed_mcp_servers_reach_claude_in_the_one_settings_object() {
+        let e = env(&[]);
+        let mut r = resolved();
+        r.allowed_mcp_servers = Some(vec!["forgejo".into(), "github".into()]);
+        let mut c = common(run_mode());
+        c.extra_args = vec!["--extra".into()];
+        let i = driver(&e).build(&r, &c).unwrap();
+        assert_eq!(i.args.iter().filter(|a| *a == "--settings").count(), 1);
+        let settings: serde_json::Value =
+            serde_json::from_str(i.value_of("--settings").unwrap()).unwrap();
+        assert_eq!(
+            settings,
+            json!({"allowedMcpServers": [{"serverName": "forgejo"}, {"serverName": "github"}]})
+        );
+        assert_eq!(i.args.last().map(String::as_str), Some("--extra"));
+
+        r.allowed_mcp_servers = Some(vec![]);
+        let i = driver(&e).build(&r, &common(run_mode())).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(i.value_of("--settings").unwrap()).unwrap();
+        assert_eq!(settings, json!({"allowedMcpServers": []}));
+
+        r.allowed_mcp_servers = Some(vec!["forgejo".into()]);
+        for origin in [
+            Origin::Fresh,
+            resumed("9f22dd1b", false),
+            resumed("9f22dd1b", true),
+        ] {
+            for mode in [
+                one_shot(origin.clone()),
+                interactive("/ccc", origin.clone()),
+            ] {
+                let i = driver(&e).build(&r, &common(mode.clone())).unwrap();
+                assert_eq!(
+                    i.args.iter().filter(|a| *a == "--settings").count(),
+                    1,
+                    "{mode:?}"
+                );
+                let settings: serde_json::Value =
+                    serde_json::from_str(i.value_of("--settings").unwrap()).unwrap();
+                assert_eq!(
+                    settings["allowedMcpServers"],
+                    json!([{"serverName": "forgejo"}]),
+                    "{mode:?}"
+                );
+                assert_eq!(
+                    settings.get("hooks").is_some(),
+                    mode.is_launch(),
+                    "{mode:?}"
+                );
+            }
+        }
     }
 
     #[test]

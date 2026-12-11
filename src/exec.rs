@@ -2504,6 +2504,8 @@ fn spawn_payload(
         auth: account.map(|a| a.auth),
         sandbox: r.sandbox,
         tools: r.tools.clone(),
+        disallowed_tools: r.disallowed_tools.clone(),
+        allowed_mcp_servers: r.allowed_mcp_servers.clone(),
         agent: r.agent.clone(),
         cwd: cwd.display().to_string(),
         session,
@@ -2836,6 +2838,8 @@ pub fn record_of(
         cwd: cwd.to_path_buf(),
         sandbox: r.sandbox,
         tools: r.tools.clone(),
+        disallowed_tools: r.disallowed_tools.clone(),
+        allowed_mcp_servers: r.allowed_mcp_servers.clone(),
         created_at: now,
         last_used_at: now,
         trace: None,
@@ -2858,6 +2862,8 @@ pub fn resolved_from(record: &SessionRecord, def: Option<&AgentDef>) -> Resolved
         effort: record.effort,
         cache_ttl: record.cache_ttl,
         tools: record.tools.clone(),
+        disallowed_tools: record.disallowed_tools.clone(),
+        allowed_mcp_servers: record.allowed_mcp_servers.clone(),
         sandbox: record.sandbox,
         body: def
             .map(|d| d.body_for(record.harness).to_string())
@@ -3019,6 +3025,8 @@ mod tests {
             model: "claude-haiku-4-5[1m]".into(),
             effort: Some(Effort::Low),
             tools: Some(vec!["Read".into()]),
+            disallowed_tools: None,
+            allowed_mcp_servers: None,
             sandbox: Sandbox::ReadOnly,
             body: "the system prompt".into(),
             goose: None,
@@ -3926,6 +3934,26 @@ mod tests {
         );
         assert_eq!(payload.session.as_deref(), Some("preset-session"));
         assert_eq!(payload.profile.as_deref(), Some("team03"));
+        assert_eq!(payload.disallowed_tools, None);
+        assert_eq!(payload.allowed_mcp_servers, None);
+    }
+
+    #[test]
+    fn the_spawn_payload_carries_the_claude_launch_keys() {
+        let mut r = resolved();
+        r.disallowed_tools = Some(vec!["Agent".into()]);
+        r.allowed_mcp_servers = Some(vec![]);
+        let payload = spawn_payload(&r, Path::new("/srv/work"), None, None, vec![]);
+        assert_eq!(payload.disallowed_tools, Some(vec!["Agent".to_string()]));
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value["allowed_mcp_servers"], serde_json::json!([]));
+        let mut older = value.clone();
+        let object = older.as_object_mut().unwrap();
+        object.remove("disallowed_tools");
+        object.remove("allowed_mcp_servers");
+        let older: crate::audit::SpawnPayload = serde_json::from_value(older).unwrap();
+        assert_eq!(older.disallowed_tools, None);
+        assert_eq!(older.allowed_mcp_servers, None);
     }
 
     /// Configures `[claude.api_keys.<name>]` with a 0600 key file holding
@@ -6129,6 +6157,54 @@ mod tests {
         let r = resolved_from(&record, Some(&def_with_other_overlay));
         assert_eq!(r.body, "the newer body");
         assert!(!def_with_other_overlay.allows(Harness::Claude));
+    }
+
+    #[test]
+    fn a_resume_carries_the_recorded_claude_launch_keys_to_the_argv() {
+        let mut r = resolved();
+        r.disallowed_tools = Some(vec!["Agent".into(), "RemoteTrigger".into()]);
+        r.allowed_mcp_servers = Some(vec![]);
+        let record = record_of(
+            &r,
+            std::path::Path::new("/srv"),
+            Some(&account()),
+            Timestamp::now(),
+        );
+        assert_eq!(record.disallowed_tools, r.disallowed_tools);
+        assert_eq!(record.allowed_mcp_servers, Some(vec![]));
+
+        let def = AgentDef::parse(
+            "---\nname: explorer\ndescription: d\nmodel: m\ndisallowed_tools: Bash\n---\nbody\n",
+            "explorer",
+        )
+        .unwrap();
+        let back = resolved_from(&record, Some(&def));
+        assert_eq!(back.disallowed_tools, r.disallowed_tools);
+        assert_eq!(back.allowed_mcp_servers, Some(vec![]));
+
+        let env = BTreeMap::new();
+        let driver = ClaudeDriver {
+            permission_mode: PermissionMode::DontAsk,
+            account: None,
+            env: &env,
+        };
+        let common = Common {
+            cwd: PathBuf::from("/srv"),
+            extra_args: vec![],
+            mode: crate::harness::modes::one_shot(crate::harness::modes::resumed(
+                "9f22dd1b", false,
+            )),
+            preset_session_id: None,
+        };
+        let i = driver.build(&back, &common).unwrap();
+        assert!(
+            i.has_arg("--disallowed-tools=Agent,RemoteTrigger"),
+            "{:?}",
+            i.args
+        );
+        let settings: serde_json::Value =
+            serde_json::from_str(i.value_of("--settings").unwrap()).unwrap();
+        assert_eq!(settings, serde_json::json!({"allowedMcpServers": []}));
     }
 
     #[test]

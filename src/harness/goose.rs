@@ -576,6 +576,8 @@ mod tests {
             model: "qwen3-coder".into(),
             effort: None,
             tools: None,
+            disallowed_tools: None,
+            allowed_mcp_servers: None,
             sandbox: Sandbox::ReadOnly,
             body: "Explore.".into(),
             goose: None,

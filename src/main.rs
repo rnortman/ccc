@@ -771,6 +771,8 @@ fn which_output(
             "sandbox": r.sandbox.as_str(),
             "prompt": prompt,
             "tools": r.tools,
+            "disallowed_tools": r.disallowed_tools,
+            "allowed_mcp_servers": r.allowed_mcp_servers,
             "profile": choice.map(|c| c.account.profile.clone()),
             "degraded": choice.and_then(|c| c.degraded.clone()),
             "stage": choice.and_then(|c| c.stage).map(config::Stage::as_str),
@@ -1015,6 +1017,8 @@ mod tests {
             model: "claude-opus-5[1M]".into(),
             effort: Some(Effort::Low),
             tools: Some(vec!["Read".into(), "Grep".into()]),
+            disallowed_tools: None,
+            allowed_mcp_servers: None,
             sandbox: Sandbox::ReadOnly,
             body: "body".into(),
             goose: None,
@@ -1993,6 +1997,26 @@ mod tests {
         .unwrap();
         assert!(v["effort"].is_null());
         assert!(v["tools"].is_null());
+        assert!(v["disallowed_tools"].is_null());
+        assert!(v["allowed_mcp_servers"].is_null());
+
+        r.disallowed_tools = Some(vec!["Agent".into(), "mcp__forgejo".into()]);
+        r.allowed_mcp_servers = Some(vec![]);
+        let v: serde_json::Value = serde_json::from_str(
+            &which_output(&r, None, &[], "explorer.md", &test_sources(), true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            v["disallowed_tools"],
+            serde_json::json!(["Agent", "mcp__forgejo"])
+        );
+        assert_eq!(v["allowed_mcp_servers"], serde_json::json!([]));
+        r.allowed_mcp_servers = Some(vec!["forgejo".into()]);
+        let v: serde_json::Value = serde_json::from_str(
+            &which_output(&r, None, &[], "explorer.md", &test_sources(), true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["allowed_mcp_servers"], serde_json::json!(["forgejo"]));
     }
 
     #[test]

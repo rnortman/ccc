@@ -200,6 +200,12 @@ pub struct SpawnPayload {
     pub auth: Option<ClaudeAuth>,
     pub sandbox: Sandbox,
     pub tools: Option<Vec<String>>,
+    /// Claude only: tools denied at launch.
+    #[serde(default)]
+    pub disallowed_tools: Option<Vec<String>>,
+    /// Claude only: the MCP servers allowed to load; `Some(empty)` loads none.
+    #[serde(default)]
+    pub allowed_mcp_servers: Option<Vec<String>>,
     /// `None` for a roleless launch.
     #[serde(default)]
     pub agent: Option<String>,

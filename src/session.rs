@@ -41,6 +41,12 @@ pub struct SessionRecord {
     pub sandbox: Sandbox,
     #[serde(default)]
     pub tools: Option<Vec<String>>,
+    /// Claude only: tools denied at launch.
+    #[serde(default)]
+    pub disallowed_tools: Option<Vec<String>>,
+    /// Claude only: the MCP servers allowed to load; `Some(empty)` loads none.
+    #[serde(default)]
+    pub allowed_mcp_servers: Option<Vec<String>>,
     pub created_at: jiff::Timestamp,
     pub last_used_at: jiff::Timestamp,
     /// Audit trace id of the invocation that last owned this session.
@@ -152,6 +158,8 @@ mod tests {
             cwd: PathBuf::from("/srv/work"),
             sandbox: Sandbox::ReadOnly,
             tools: Some(vec!["Read".into()]),
+            disallowed_tools: None,
+            allowed_mcp_servers: None,
             created_at: jiff::Timestamp::now(),
             last_used_at: jiff::Timestamp::now(),
             trace: None,
@@ -199,6 +207,28 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(raw["agent"].is_null(), "{text}");
         assert_eq!(load_from(dir.path(), "roleless").unwrap(), r);
+    }
+
+    #[test]
+    fn claude_launch_keys_round_trip_and_default_to_none_on_older_records() {
+        let dir = TempDir::new("sessions-launch-keys");
+        let mut r = record();
+        r.harness = Harness::Claude;
+        r.disallowed_tools = Some(vec!["Agent".into(), "RemoteTrigger".into()]);
+        r.allowed_mcp_servers = Some(vec![]);
+        save_in(dir.path(), "with", &r).unwrap();
+        let back = load_from(dir.path(), "with").unwrap();
+        assert_eq!(back, r);
+        assert_eq!(back.allowed_mcp_servers, Some(vec![]));
+
+        let mut value = serde_json::to_value(record()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("disallowed_tools");
+        object.remove("allowed_mcp_servers");
+        std::fs::write(dir.path().join("older.json"), value.to_string()).unwrap();
+        let older = load_from(dir.path(), "older").unwrap();
+        assert_eq!(older.disallowed_tools, None);
+        assert_eq!(older.allowed_mcp_servers, None);
     }
 
     #[test]

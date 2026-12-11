@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **New: an agent definition can deny Claude tools (`disallowed_tools`).**
+  List the tools a Claude agent must not have, whether or not it also
+  sets `tools`: built-in tools such as `Agent` (Claude Code's in-session
+  subagents, which run outside `ccc`) and `RemoteTrigger` (which creates
+  cloud scheduled tasks in the claude.ai account), and MCP tools by
+  pattern: `mcp__*` for all of them, `mcp__<server>` or `mcp__<server>__*`
+  for one server's, `mcp__<server>__<tool>` for one tool. `ccc` passes the
+  list to Claude Code as `--disallowed-tools` on every `run`, `resume`,
+  fork and `launch`. Names are not checked, so a misspelt entry denies
+  nothing; an entry containing a comma is refused.
+- **New: an agent definition can choose which MCP servers Claude loads
+  (`allowed_mcp_servers`).** Name the configured servers to load; `[]`
+  loads none, and leaving the key out keeps today's behaviour (every
+  server). claude.ai connectors cannot be named, so setting the key drops
+  them. `ccc` passes the list in the settings it hands Claude Code, which
+  one-shot runs now also receive when the key is set. A `--settings` of
+  your own in `[claude] extra_args`, or after `--` on `ccc launch`,
+  replaces `ccc`'s and with it this list.
+- Both keys apply to Claude only (Codex and Goose ignore them), are
+  recorded with the session so a `resume` or fork keeps the lists it
+  started with, and appear in the audit `spawn` record and in `ccc which
+  --json`. See the README's agent-definition section.
+
 ## 0.13.0 — 2026-12-11
 
 - **Breaking (config): three broker timing keys are removed.**

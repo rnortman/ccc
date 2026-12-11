@@ -394,6 +394,8 @@ mod tests {
             model: "gpt-5.6-luna".into(),
             effort: Some(Effort::Low),
             tools: None,
+            disallowed_tools: None,
+            allowed_mcp_servers: None,
             sandbox: Sandbox::ReadOnly,
             body: "Write the file.".into(),
             goose: None,
@@ -645,6 +647,25 @@ mod tests {
                 &["--extra", "-"]
             };
             assert_eq!(&i.args[i.args.len() - tail.len()..], tail, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn claude_launch_keys_leave_the_codex_argv_unchanged() {
+        let id = "t-1234";
+        for mode in [
+            interactive("/ccc", Origin::Fresh),
+            interactive("/ccc", resumed(id, true)),
+            one_shot(Origin::Fresh),
+            one_shot(resumed(id, false)),
+        ] {
+            let mut r = resolved();
+            r.disallowed_tools = Some(vec!["Agent".into(), "mcp__forgejo".into()]);
+            r.allowed_mcp_servers = Some(vec![]);
+            let c = common(mode.clone());
+            let with = driver().build(&r, &c).unwrap();
+            let without = driver().build(&resolved(), &c).unwrap();
+            assert_eq!(with.args, without.args, "{mode:?}");
         }
     }
 

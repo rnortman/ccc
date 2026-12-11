@@ -1578,6 +1578,8 @@ mod tests {
             auth,
             sandbox: crate::agents::Sandbox::ReadOnly,
             tools: None,
+            disallowed_tools: None,
+            allowed_mcp_servers: None,
             agent: Some("explorer".into()),
             cwd: "/work".into(),
             session: Some("s-1".into()),

@@ -27,6 +27,11 @@ pub struct Resolved {
     pub cache_ttl: Option<CacheTtl>,
     /// Claude only; `None` means the harness default tool set.
     pub tools: Option<Vec<String>>,
+    /// Claude only: tools denied at launch; `None` denies nothing.
+    pub disallowed_tools: Option<Vec<String>>,
+    /// Claude only: the MCP servers allowed to load; `None` filters none and
+    /// `Some(empty)` loads none.
+    pub allowed_mcp_servers: Option<Vec<String>>,
     /// Codex only.
     pub sandbox: Sandbox,
     pub body: String,
@@ -332,6 +337,8 @@ pub fn resolve(
             effort,
             cache_ttl,
             tools: def.tools.clone(),
+            disallowed_tools: def.disallowed_tools.clone(),
+            allowed_mcp_servers: def.allowed_mcp_servers.clone(),
             sandbox: def.codex_sandbox,
             body: def.body_for(harness).to_string(),
             goose: None,
@@ -372,6 +379,8 @@ pub fn resolve_roleless(
         effort,
         cache_ttl: None,
         tools: None,
+        disallowed_tools: None,
+        allowed_mcp_servers: None,
         sandbox: Sandbox::default(),
         body: String::new(),
         goose: None,
@@ -420,6 +429,8 @@ mod tests {
         assert_eq!(r.harness, Harness::Claude);
         assert_eq!(r.body, "");
         assert_eq!(r.tools, None);
+        assert_eq!(r.disallowed_tools, None);
+        assert_eq!(r.allowed_mcp_servers, None);
 
         let c = site_cfg("[launch]\nmodel = \"fable\"\neffort = \"medium\"\n");
         let r = resolve_roleless(&c, None, None).unwrap();
@@ -494,6 +505,21 @@ mod tests {
         assert_eq!(r.tools.unwrap(), vec!["Read", "Grep"]);
         assert_eq!(r.sandbox, Sandbox::ReadOnly);
         assert_eq!(r.body, "body");
+    }
+
+    #[test]
+    fn the_claude_launch_keys_reach_the_resolution() {
+        let (r, _) = resolve(&agents_cfg(""), &env(&[]), &def(), None, None).unwrap();
+        assert_eq!(r.disallowed_tools, None);
+        assert_eq!(r.allowed_mcp_servers, None);
+        let with_keys = AgentDef::parse(
+            "---\nname: explorer\ndescription: d\nmodel: m\ndisallowed_tools: Agent, mcp__forgejo\nallowed_mcp_servers: []\n---\nbody\n",
+            "explorer",
+        )
+        .unwrap();
+        let (r, _) = resolve(&agents_cfg(""), &env(&[]), &with_keys, None, None).unwrap();
+        assert_eq!(r.disallowed_tools.unwrap(), vec!["Agent", "mcp__forgejo"]);
+        assert_eq!(r.allowed_mcp_servers, Some(vec![]));
     }
 
     #[test]

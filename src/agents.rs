@@ -47,6 +47,10 @@ struct Frontmatter {
     cache_ttl: Option<String>,
     #[serde(default, deserialize_with = "deserialize_tools")]
     tools: Option<StringList>,
+    #[serde(default, deserialize_with = "deserialize_disallowed_tools")]
+    disallowed_tools: Option<StringList>,
+    #[serde(default, deserialize_with = "deserialize_allowed_mcp_servers")]
+    allowed_mcp_servers: Option<StringList>,
     #[serde(default, deserialize_with = "deserialize_harness")]
     harness: Option<StringList>,
     #[serde(default)]
@@ -75,6 +79,24 @@ where
     D: Deserializer<'de>,
 {
     deserialize_string_list(deserializer, "tools")
+}
+
+fn deserialize_disallowed_tools<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<StringList>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_string_list(deserializer, "disallowed_tools")
+}
+
+fn deserialize_allowed_mcp_servers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<StringList>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_string_list(deserializer, "allowed_mcp_servers")
 }
 
 fn deserialize_harness<'de, D>(deserializer: D) -> std::result::Result<Option<StringList>, D::Error>
@@ -130,17 +152,53 @@ where
 impl StringList {
     /// Normalizes entries, returning `None` when nothing is named.
     fn into_vec(self) -> Option<Vec<String>> {
+        let values = self.into_entries();
+        (!values.is_empty()).then_some(values)
+    }
+
+    /// Splits a CSV value, then trims entries and drops the empty ones.
+    fn into_entries(self) -> Vec<String> {
         let values: Vec<String> = match self {
             StringList::Csv(s) => s.split(',').map(str::to_string).collect(),
             StringList::List(v) => v,
         };
-        let values: Vec<String> = values
+        values
             .into_iter()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .collect();
-        (!values.is_empty()).then_some(values)
+            .collect()
     }
+}
+
+/// `disallowed_tools`: `None` when nothing is named. Claude Code splits the
+/// joined value on commas, so a list entry holding one is refused.
+fn parse_disallowed_tools(value: Option<StringList>) -> Result<Option<Vec<String>>> {
+    if let Some(StringList::List(entries)) = &value {
+        if let Some(entry) = entries.iter().find(|entry| entry.contains(',')) {
+            bail!("`disallowed_tools` entry {entry:?} contains a comma; list each tool separately");
+        }
+    }
+    Ok(value.and_then(StringList::into_vec))
+}
+
+/// `allowed_mcp_servers`: absent is `None` (no allowlist); present is the
+/// list of server names, possibly empty (no server loads).
+fn parse_allowed_mcp_servers(value: Option<StringList>) -> Result<Option<Vec<String>>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let servers = value.into_entries();
+    for server in &servers {
+        let valid = server
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid {
+            bail!(
+                "`allowed_mcp_servers` entry {server:?} is not a server name: use letters, digits, hyphens and underscores only"
+            );
+        }
+    }
+    Ok(Some(servers))
 }
 
 fn parse_harnesses(value: StringList) -> Result<Option<Vec<Harness>>> {
@@ -186,6 +244,10 @@ pub struct AgentDef {
     /// Claude only: the prompt-cache TTL, parsed at resolve time.
     pub cache_ttl: Option<String>,
     pub tools: Option<Vec<String>>,
+    /// Claude only: tools denied at launch.
+    pub disallowed_tools: Option<Vec<String>>,
+    /// Claude only: the MCP servers allowed to load; `Some(empty)` loads none.
+    pub allowed_mcp_servers: Option<Vec<String>>,
     pub codex_model: Option<String>,
     pub codex_effort: Option<String>,
     pub codex_sandbox: Sandbox,
@@ -280,6 +342,8 @@ impl AgentDef {
         let codex_effort = blank_to_none(fm.codex_effort);
         let goose_model = blank_to_none(fm.goose_model);
         let harness = fm.harness.map(parse_harnesses).transpose()?.flatten();
+        let disallowed_tools = parse_disallowed_tools(fm.disallowed_tools)?;
+        let allowed_mcp_servers = parse_allowed_mcp_servers(fm.allowed_mcp_servers)?;
         let lists_goose = harness
             .as_ref()
             .is_some_and(|h| h.contains(&Harness::Goose));
@@ -363,6 +427,8 @@ impl AgentDef {
             effort,
             cache_ttl,
             tools: fm.tools.and_then(StringList::into_vec),
+            disallowed_tools,
+            allowed_mcp_servers,
             codex_model,
             codex_effort,
             codex_sandbox: fm.codex_sandbox.unwrap_or_default(),
@@ -485,6 +551,8 @@ mod tests {
             ("tools", "{}"),
             ("harness", "42"),
             ("harness", "{}"),
+            ("disallowed_tools", "42"),
+            ("allowed_mcp_servers", "{}"),
         ] {
             let text =
                 format!("---\nname: c\ndescription: d\nmodel: m\n{key}: {value}\n---\nbody\n");
@@ -589,6 +657,85 @@ mod tests {
             AgentDef::parse(text, "c").unwrap().tools.unwrap(),
             vec!["Read", "Grep"]
         );
+    }
+
+    #[test]
+    fn disallowed_tools_take_csv_and_list_forms() {
+        for value in [
+            "disallowed_tools: Agent, RemoteTrigger, mcp__forgejo",
+            "disallowed_tools:\n  - Agent\n  - ' RemoteTrigger '\n  - mcp__forgejo",
+        ] {
+            let text = format!("---\nname: c\ndescription: d\nmodel: m\n{value}\n---\nbody\n");
+            let d = AgentDef::parse(&text, "c").unwrap();
+            assert_eq!(
+                d.disallowed_tools.unwrap(),
+                vec!["Agent", "RemoteTrigger", "mcp__forgejo"],
+                "{value}"
+            );
+        }
+        for value in ["", "disallowed_tools: \"\"\n", "disallowed_tools: []\n"] {
+            let text = format!("---\nname: c\ndescription: d\nmodel: m\n{value}---\nbody\n");
+            assert_eq!(AgentDef::parse(&text, "c").unwrap().disallowed_tools, None);
+        }
+    }
+
+    #[test]
+    fn a_disallowed_tools_list_entry_with_a_comma_is_refused() {
+        let text = "---\nname: c\ndescription: d\nmodel: m\ndisallowed_tools:\n  - Agent,Bash\n---\nbody\n";
+        let err = format!("{:#}", AgentDef::parse(text, "c").unwrap_err());
+        assert!(
+            err.contains("`disallowed_tools`")
+                && err.contains("\"Agent,Bash\"")
+                && err.contains("comma"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn allowed_mcp_servers_keep_an_empty_list_distinct_from_absent() {
+        for (value, expected) in [
+            ("", None),
+            ("allowed_mcp_servers: []\n", Some(vec![])),
+            ("allowed_mcp_servers: \"\"\n", Some(vec![])),
+            (
+                "allowed_mcp_servers: forgejo, my_server-2\n",
+                Some(vec!["forgejo", "my_server-2"]),
+            ),
+            (
+                "allowed_mcp_servers:\n  - forgejo\n  - ' github '\n",
+                Some(vec!["forgejo", "github"]),
+            ),
+        ] {
+            let text = format!("---\nname: c\ndescription: d\nmodel: m\n{value}---\nbody\n");
+            let d = AgentDef::parse(&text, "c").unwrap();
+            assert_eq!(
+                d.allowed_mcp_servers,
+                expected.map(|v| v.into_iter().map(String::from).collect::<Vec<_>>()),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_mcp_servers_refuse_a_name_claude_cannot_match() {
+        for entry in ["claude.ai Slack", "a.b", "srv/x"] {
+            let text = format!(
+                "---\nname: c\ndescription: d\nmodel: m\nallowed_mcp_servers:\n  - forgejo\n  - '{entry}'\n---\nbody\n"
+            );
+            let err = format!("{:#}", AgentDef::parse(&text, "c").unwrap_err());
+            assert!(
+                err.contains("`allowed_mcp_servers`") && err.contains(&format!("{entry:?}")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_launch_keys_are_accepted_on_a_codex_only_definition() {
+        let text = "---\nname: c\ndescription: d\nharness: codex\ncodex_model: g\ndisallowed_tools: Agent\nallowed_mcp_servers: []\n---\nbody\n";
+        let d = AgentDef::parse(text, "c").unwrap();
+        assert_eq!(d.disallowed_tools.unwrap(), vec!["Agent"]);
+        assert_eq!(d.allowed_mcp_servers, Some(vec![]));
     }
 
     #[test]

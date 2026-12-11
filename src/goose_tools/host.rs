@@ -1006,6 +1006,8 @@ mod tests {
             cwd,
             sandbox: crate::agents::Sandbox::ReadOnly,
             tools: None,
+            disallowed_tools: None,
+            allowed_mcp_servers: None,
             created_at: jiff::Timestamp::now(),
             last_used_at: jiff::Timestamp::now(),
             trace: None,
