@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.14.0 — 2026-12-11
+
 - **New: an agent definition can deny Claude tools (`disallowed_tools`).**
   List the tools a Claude agent must not have, whether or not it also
   sets `tools`: built-in tools such as `Agent` (Claude Code's in-session
