@@ -1124,37 +1124,6 @@ that sets the variable is kept. A nested `ccc` under a different site config
 with no `[claude.api_keys]` does not apply the rule. So a key belongs only
 under agents and in directories trusted with it.
 
-### Before you rely on this
-
-`ccc`'s tests never run with a real key. Which credential a key turn bills,
-what the Platform says when it refuses a turn for spend, and how close the
-cost estimate is to the bill are assumptions, not tested facts; and `ccc`'s
-bus is not tested against a real broker. Run these once with your own key:
-
-| Step | Run | Should show | If not |
-|---|---|---|---|
-| A1, which credential is billed | With a subscription login present in `~/.claude`: `ccc run <agent> --profile <key> "say hi"`, then `ccc budget` | The trailer names the key as `profile`; `ccc budget` shows one more turn and a non-zero spend; the Platform console shows usage on the key; no profile's window moves in `ccc which` at the next usage reading | No config line corrects this. Remove the key's `[claude.api_keys.<key>]` table and stop: the subscription is being billed |
-| A2, the refusal message (the spend-limit refusal only) | In the Platform console set the key's or workspace's spend limit below its current usage; `ccc run <agent> --profile <key> "say hi"`; `ccc budget` | The turn is refused, in one of two ways. Exit 4, and `ccc budget` shows the key exhausted with the Platform's message: a configured pattern matches the spend-limit refusal. Or exit 1 with the Platform's message on stderr: none does yet | On exit 1: add a glob matching that message to the key's `exhausted_patterns`, beside what is there and not in place of it, and run again; it should now be exit 4. A turn that succeeds confirms nothing: the limit has not taken effect. Afterwards raise the limit back to the value you keep and `ccc budget clear <key>` |
-| A3, the estimate against the bill | After a few dozen key turns: `ccc budget`, beside the console's month-to-date figure for the key | The two agree within a few percent | `ccc budget set <key> --remaining <console figure> --at <when you read it>` (or `--spent` with the console's month-to-date spend), and raise the key's `reserve_usd` to cover the drift seen |
-| The bus on your broker | With `[bus] enabled`: `mosquitto_sub -v -t '<prefix>/agents/#'` in one terminal, `ccc run …` in another; then `kill -9` a running `ccc` | The session record appears and is republished about every 30 seconds; the `ended` event; the retained record withdrawn; after the kill, a new subscriber no longer receives the record within 90 seconds; no refusal note on stderr | A refusal note: the broker user lacks write on `<prefix>/agents/<publisher>/#` (the ACL lines in "Bus"). A record that never expires: the broker does not honour MQTT 5 message expiry |
-| One connection, no wait | With a local mosquitto run with `-v` and a running usage daemon: `time ccc which <type>`, once with `[bus] enabled` and once without; then stop mosquitto and time it again | One `New client connected` line per `ccc` process; no "still arriving" note; each run with the broker up takes no more than tens of milliseconds longer than the run with it stopped (whose connection is refused at once) | Two connections, the note, or a difference of 100 ms or more: the first read is not ending on the broker's retained data |
-
-Set a spend limit on the key or its workspace in the Platform console, and
-keep it: without one the Platform may bill overage instead of refusing a
-turn, and then nothing raises the exhausted flag and the estimate is the only
-brake. Under that limit the spend-limit refusal may well be the one that
-fires, which is why the A2 step provokes it.
-
-The A2 step does not settle the other refusal, the credit running out. That
-one cannot be provoked on demand, the two are not known to share a message,
-and the default pattern `*credit balance is too low*` is a guess at the
-credit-gone message which the step neither confirms nor refutes, so keep it
-whatever the step shows. It is settled the first time the credit actually
-runs out: a key turn that exits 4, with `ccc budget` showing the key
-exhausted, means a pattern matched; key turns that fail with exit 1 and a
-Platform message about credit or billing mean none did, and the remedy is the
-same — add a glob for that message to `exhausted_patterns`.
-
 ## Budget
 
 Each key has one ledger per host, at `<state home>/ccc/budget/<name>.json`

@@ -408,9 +408,6 @@ impl Default for ClaudeConfig {
 }
 
 /// The message globs that mark a refused key turn as the credit running out.
-// TODO(api-key-assumptions-unconfirmed): A2 — this pattern is a guess at the
-// Platform's credit-gone message, and no default matches the spend-limit
-// refusal; neither has been seen from a real key.
 pub const DEFAULT_EXHAUSTED_PATTERNS: &[&str] = &["*credit balance is too low*"];
 
 /// One `[claude.api_keys.<name>]`: a Claude Platform API key with a monthly

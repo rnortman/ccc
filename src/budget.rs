@@ -287,9 +287,6 @@ impl Ledgers {
 
     /// Charges one key turn: the sum of the costs its process's results
     /// stated, or nothing and one more unmeasured turn when none stated one.
-    // TODO(api-key-assumptions-unconfirmed): A3 — the charge is Claude Code's
-    // own `model_usage_since_last_result` cost, which has never been compared
-    // with what the Platform bills for a key turn.
     pub fn charge(
         &self,
         name: &str,

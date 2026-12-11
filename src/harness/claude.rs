@@ -200,9 +200,6 @@ impl Account {
                     remove,
                 ))
             }
-            // TODO(api-key-assumptions-unconfirmed): A1 — that `claude -p` bills
-            // this key, not the subscription login in `~/.claude`, has not been
-            // checked against a real key.
             ClaudeAuth::ApiKey => {
                 // An inherited key is overwritten: the config names the key.
                 // Without `CLAUDE_CONFIG_DIR` the child uses `~/.claude`.
