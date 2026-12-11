@@ -655,8 +655,6 @@ pub struct SelectionConfig {
     /// How much general quota the interactive reserve holds, in percentage
     /// points of one account's general weekly bucket.
     pub interactive_reserve_pct: f64,
-    pub mqtt_quiesce_ms: u64,
-    pub mqtt_timeout_ms: u64,
     /// The weekly-reset offset, in hours, for every profile whose own tables
     /// set no weekly-reset override.
     weekly_reset_earlier_h: Option<f64>,
@@ -755,8 +753,6 @@ impl Default for SelectionConfig {
         const STALE_GRACE_S: u64 = 3600;
         /// 1% of the Fable bucket costs this many % of the general bucket.
         const FABLE_GENERAL_RATIO: f64 = 0.5;
-        const MQTT_QUIESCE_MS: u64 = 1500;
-        const MQTT_TIMEOUT_MS: u64 = 8000;
         const INTERACTIVE_RESERVE_PCT: f64 = 15.0;
 
         SelectionConfig {
@@ -772,8 +768,6 @@ impl Default for SelectionConfig {
             stage_order: vec![Stage::Quota, Stage::ApiKey, Stage::FableReserve],
             interactive_reserve_profiles: Vec::new(),
             interactive_reserve_pct: INTERACTIVE_RESERVE_PCT,
-            mqtt_quiesce_ms: MQTT_QUIESCE_MS,
-            mqtt_timeout_ms: MQTT_TIMEOUT_MS,
             weekly_reset_earlier_h: None,
             profile: BTreeMap::new(),
         }
@@ -805,13 +799,6 @@ impl SelectionConfig {
             anyhow::bail!(
                 "[claude.selection] fable_general_ratio must not be negative (got {})",
                 self.fable_general_ratio
-            );
-        }
-        if self.mqtt_quiesce_ms == 0 || self.mqtt_timeout_ms == 0 {
-            anyhow::bail!(
-                "[claude.selection] mqtt_quiesce_ms and mqtt_timeout_ms must be greater than 0 (got {} and {})",
-                self.mqtt_quiesce_ms,
-                self.mqtt_timeout_ms
             );
         }
         if self.stage_order.contains(&Stage::InteractiveReserve) {
@@ -1085,10 +1072,32 @@ fn absolute_after_tilde(s: &str) -> bool {
     s == "~" || s.starts_with("~/") || std::path::Path::new(s).is_absolute()
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct MqttConfig {
     pub config: Option<String>,
+    /// How long the first read of a process waits, from the moment the
+    /// connection is opened, for the connection and a complete view of the
+    /// broker's retained data. Later reads never wait.
+    pub timeout_ms: u64,
+}
+
+impl Default for MqttConfig {
+    fn default() -> Self {
+        MqttConfig {
+            config: None,
+            timeout_ms: 3000,
+        }
+    }
+}
+
+impl MqttConfig {
+    fn validate(&self) -> Result<()> {
+        if self.timeout_ms == 0 {
+            anyhow::bail!("[mqtt] timeout_ms must be greater than 0");
+        }
+        Ok(())
+    }
 }
 
 /// `[bus]`: publishing this host's invocations and API key spend into the
@@ -1096,16 +1105,20 @@ pub struct MqttConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BusConfig {
-    /// Off: no connection, nothing published, budgets read this host only.
+    /// Off: nothing published. The connection is still made, for usage and
+    /// every host's account records, when profiles or API keys are
+    /// configured; a broker that cannot be read leaves budgets on this host's
+    /// files.
     pub enabled: bool,
-    /// The `<pub>` segment of every topic. Topic-safe.
+    /// The `<pub>` segment of every topic. Topic-safe. Also the identity
+    /// account records are read as, whether or not this host publishes.
     pub publisher: String,
-    /// The `<h>` segment; `None` takes the system hostname.
+    /// The `<h>` segment; `None` takes the system hostname. Also the identity
+    /// account records are read as, whether or not this host publishes.
     pub host: Option<String>,
     /// How many leading characters of the prompt go into a session's
     /// `title`; 0 publishes no prompt text.
     pub prompt_chars: usize,
-    pub connect_timeout_ms: u64,
     /// The most a clean exit waits for queued publishes.
     pub flush_timeout_ms: u64,
 }
@@ -1117,7 +1130,6 @@ impl Default for BusConfig {
             publisher: "ccc".to_string(),
             host: None,
             prompt_chars: 0,
-            connect_timeout_ms: 3000,
             flush_timeout_ms: 2000,
         }
     }
@@ -1138,12 +1150,8 @@ impl BusConfig {
                 );
             }
         }
-        if self.connect_timeout_ms == 0 || self.flush_timeout_ms == 0 {
-            anyhow::bail!(
-                "[bus] connect_timeout_ms and flush_timeout_ms must be greater than 0 (got {} and {})",
-                self.connect_timeout_ms,
-                self.flush_timeout_ms
-            );
+        if self.flush_timeout_ms == 0 {
+            anyhow::bail!("[bus] flush_timeout_ms must be greater than 0");
         }
         Ok(())
     }
@@ -1288,6 +1296,7 @@ impl Config {
             );
         }
         self.goose.validate()?;
+        self.mqtt.validate()?;
         self.bus.validate()?;
         let tuning = Tuning::default().overlay(&self.claude.tuning_layer()?);
         if let Err(fault) = tuning.check_ramps() {
@@ -2677,19 +2686,19 @@ box_ro = [\"{entry}\"]
         assert_eq!(cfg.bus.publisher, "ccc");
         assert_eq!(cfg.bus.host, None);
         assert_eq!(cfg.bus.prompt_chars, 0);
-        assert_eq!(cfg.bus.connect_timeout_ms, 3000);
         assert_eq!(cfg.bus.flush_timeout_ms, 2000);
+        assert_eq!(cfg.mqtt.timeout_ms, 3000);
         assert!(cfg.claude.api_keys.is_empty());
 
         let cfg = site_cfg(
-            "[bus]\nenabled = true\npublisher = \"ccc-lab\"\nhost = \"atlas\"\nprompt_chars = 40\nconnect_timeout_ms = 500\nflush_timeout_ms = 100\n",
+            "[bus]\nenabled = true\npublisher = \"ccc-lab\"\nhost = \"atlas\"\nprompt_chars = 40\nflush_timeout_ms = 100\n[mqtt]\ntimeout_ms = 500\n",
         )
         .unwrap();
         assert!(cfg.bus.enabled);
         assert_eq!(cfg.bus.publisher, "ccc-lab");
         assert_eq!(cfg.bus.host.as_deref(), Some("atlas"));
         assert_eq!(cfg.bus.prompt_chars, 40);
-        assert_eq!(cfg.bus.connect_timeout_ms, 500);
+        assert_eq!(cfg.mqtt.timeout_ms, 500);
         assert_eq!(cfg.bus.flush_timeout_ms, 100);
     }
 
@@ -2700,7 +2709,6 @@ box_ro = [\"{entry}\"]
             ("publisher = \"\"", "publisher"),
             ("publisher = \"ccc/x\"", "publisher"),
             ("host = \"at+las\"", "host"),
-            ("connect_timeout_ms = 0", "connect_timeout_ms"),
             ("flush_timeout_ms = 0", "flush_timeout_ms"),
         ];
         for (line, key) in cases {
@@ -2709,8 +2717,33 @@ box_ro = [\"{entry}\"]
             assert!(err.contains(key), "{line} gave {err}");
             assert!(err.contains("[bus]"), "{line} gave {err}");
         }
+        let err = site_cfg("[mqtt]\ntimeout_ms = 0\n")
+            .unwrap_err()
+            .root_cause()
+            .to_string();
+        assert!(err.contains("[mqtt] timeout_ms"), "{err}");
         let err = format!("{:#}", site_cfg("[bus]\ntopic = \"x\"\n").unwrap_err());
         assert!(err.contains("topic"), "{err}");
+    }
+
+    #[test]
+    fn the_retired_broker_wait_keys_are_unknown_fields() {
+        let cases = [
+            (
+                "[claude.selection]\nmqtt_quiesce_ms = 1500\n",
+                "mqtt_quiesce_ms",
+            ),
+            (
+                "[claude.selection]\nmqtt_timeout_ms = 8000\n",
+                "mqtt_timeout_ms",
+            ),
+            ("[bus]\nconnect_timeout_ms = 3000\n", "connect_timeout_ms"),
+        ];
+        for (text, key) in cases {
+            let err = format!("{:#}", site_cfg(text).unwrap_err());
+            assert!(err.contains("unknown field"), "{key} gave {err}");
+            assert!(err.contains(key), "{key} gave {err}");
+        }
     }
 
     #[test]
@@ -2745,8 +2778,6 @@ box_ro = [\"{entry}\"]
             ("five_hour_floor_pct = 20.0", "five_hour_floor_pct"),
             ("five_hour_knee_pct = 140.0", "five_hour_knee_pct"),
             ("five_hour_floor_pct = -1.0", "five_hour_floor_pct"),
-            ("mqtt_timeout_ms = 0", "mqtt_timeout_ms"),
-            ("mqtt_quiesce_ms = 0", "mqtt_quiesce_ms"),
         ];
         for (line, key) in cases {
             let text = format!("[claude.selection]\n{line}\n");

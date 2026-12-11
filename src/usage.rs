@@ -1,18 +1,16 @@
-//! One retained-state read of the `claude/usage` topic tree, flattened into the
+//! The `claude/usage` topic tree as the bus caches it, flattened into the
 //! per-profile numbers the account scorer needs.
 //!
 //! The broker is never load-bearing: every failure path collapses to
 //! [`UsageSource::Unavailable`] with a reason, and the caller falls back to
 //! configured preference order.
 
-use std::time::Duration;
-
-use anyhow::{Context, Result};
-use claude_usage_mqtt_client::{load_client_config, ClientConfig, Event, UsageClient};
+use anyhow::Result;
+use claude_usage_mqtt_client::{load_client_config, ClientConfig, Event};
 use claude_usage_mqtt_core::{resolve_password, AuthState, ONLINE};
 use jiff::Timestamp;
 
-use crate::config::{expand_tilde_in, EnvSource, MqttConfig, SelectionConfig};
+use crate::config::{expand_tilde_in, EnvSource, MqttConfig};
 
 /// One usage window of one profile.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,52 +76,6 @@ pub enum UsageSource {
     Unavailable(String),
 }
 
-/// Read the retained tree once. Never fails: a broker that cannot be reached,
-/// authenticated to, or read within `mqtt_timeout_ms` yields `Unavailable`, so
-/// a spawn is delayed by at most the timeout and never blocked. The bound
-/// covers connecting, the retained read and disconnecting together.
-pub fn fetch(mqtt: &MqttConfig, sel: &SelectionConfig, env: &dyn EnvSource) -> UsageSource {
-    match try_fetch(mqtt, sel, env) {
-        Ok(report) => UsageSource::Report(report),
-        Err(e) => UsageSource::Unavailable(format!("{e:#}")),
-    }
-}
-
-fn try_fetch(mqtt: &MqttConfig, sel: &SelectionConfig, env: &dyn EnvSource) -> Result<UsageReport> {
-    let client_config = broker_config(mqtt, env)?;
-    let quiesce = Duration::from_millis(sel.mqtt_quiesce_ms);
-    let timeout = Duration::from_millis(sel.mqtt_timeout_ms);
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("starting the mqtt runtime")?;
-
-    // The connect handshake and the disconnect have bounds of their own that
-    // the caller never set, so the whole read is wrapped in the one budget the
-    // caller did set.
-    runtime.block_on(async move {
-        let read = async {
-            let mut client = UsageClient::connect(client_config)
-                .await
-                .context("connecting to the usage broker")?;
-            let events = client
-                .fetch_retained(quiesce, timeout)
-                .await
-                .context("reading retained usage state")?;
-            client.disconnect().await;
-            Ok::<UsageReport, anyhow::Error>(report_from(events))
-        };
-        match tokio::time::timeout(timeout, read).await {
-            Ok(report) => report,
-            Err(_) => anyhow::bail!(
-                "the usage broker did not answer within {} ms",
-                timeout.as_millis()
-            ),
-        }
-    })
-}
-
 /// Broker connection settings: the usage client's own config discovery (or the
 /// path named in `[mqtt] config`), with the password taken from the environment
 /// or the file it names — never from an argument, which `ps` would show.
@@ -144,9 +96,10 @@ pub fn broker_config(mqtt: &MqttConfig, env: &dyn EnvSource) -> Result<ClientCon
     Ok(cfg)
 }
 
-/// Flatten the decoded retained events. A profile that published several
-/// snapshots cannot happen (one retained value per topic), so the last one wins.
-fn report_from(events: Vec<Event>) -> UsageReport {
+/// Flatten the decoded events of the bus's cache. A profile that published
+/// several snapshots cannot happen (one cached value per topic), so the last
+/// one wins.
+pub fn report_from(events: Vec<Event>) -> UsageReport {
     let mut report = UsageReport::default();
     for event in events {
         match event {
@@ -324,22 +277,16 @@ mod tests {
     }
 
     #[test]
-    fn a_broker_that_is_not_there_is_unavailable_not_an_error() {
+    fn broker_settings_from_a_missing_file_are_an_error() {
         let env: std::collections::BTreeMap<String, String> =
             [("HOME".to_string(), "/nonexistent-home".to_string())]
                 .into_iter()
                 .collect();
         let mqtt = MqttConfig {
             config: Some("/nonexistent/client.toml".to_string()),
+            ..MqttConfig::default()
         };
-        let mut sel = SelectionConfig::default();
-        sel.mqtt_quiesce_ms = 10;
-        sel.mqtt_timeout_ms = 50;
-        match fetch(&mqtt, &sel, &env) {
-            UsageSource::Unavailable(reason) => {
-                assert!(reason.contains("does not exist"), "{reason}")
-            }
-            UsageSource::Report(_) => panic!("a missing config file must not yield a report"),
-        }
+        let err = format!("{:#}", broker_config(&mqtt, &env).unwrap_err());
+        assert!(err.contains("does not exist"), "{err}");
     }
 }

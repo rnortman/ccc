@@ -616,17 +616,11 @@ fn log(args: LogArgs) -> Result<i32> {
 
 fn which(args: WhichArgs) -> Result<i32> {
     let (cfg, sources) = Config::load_with_sources_in(&ProcessEnv)?;
-    let usage = || usage::fetch(&cfg.mqtt, &cfg.claude.selection, &ProcessEnv);
-    // A short-lived bus for the one account read; its notes go to stderr.
-    let accounts = || {
-        let bus = bus::open(&cfg, &ProcessEnv, bus_client_id());
-        let read = budget::bus_accounts(&cfg, &ProcessEnv, Timestamp::now(), bus.as_ref());
-        for note in bus.close() {
-            harness::diag(format_args!("note: {note}"));
-        }
-        read
-    };
-    which_with(
+    // The process's one broker connection; its notes go to stderr.
+    let bus = bus::open(&cfg, &ProcessEnv, bus_client_id());
+    let usage = || bus.usage();
+    let accounts = || budget::bus_accounts(&cfg, &ProcessEnv, Timestamp::now(), bus.as_ref());
+    let code = which_with(
         &WhichCtx {
             cfg: &cfg,
             sources: &sources,
@@ -640,7 +634,11 @@ fn which(args: WhichArgs) -> Result<i32> {
         args.json,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
-    )
+    );
+    for note in bus.close() {
+        harness::diag(format_args!("note: {note}"));
+    }
+    code
 }
 
 struct WhichCtx<'a> {

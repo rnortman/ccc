@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- **Breaking (config): three broker timing keys are removed.**
+  `[claude.selection] mqtt_quiesce_ms`, `[claude.selection]
+  mqtt_timeout_ms` and `[bus] connect_timeout_ms` no longer exist, and a
+  config that still sets any of them is refused at load with `unknown
+  field`. Delete them. Their replacement is one key, `[mqtt] timeout_ms`
+  (default 3000): the longest a `ccc` process waits for its broker
+  connection and the broker's stored data on its first read.
+- **Faster account selection: no more 1.5 s wait per broker read.** `ccc`
+  reads usage readings and every host's account records (API-key spend
+  and exhausted flags) from the MQTT broker. It used to connect afresh for
+  each read and wait for 1.5 s of silence before trusting what it had, up
+  to three times in one `ccc run`. Each `ccc` process now opens one broker
+  connection at start, keeps the latest message on every topic it reads,
+  and answers every later read from that copy. The first read waits only
+  until the broker has delivered its stored data, normally a few
+  milliseconds on a local broker; if that takes longer than `[mqtt]
+  timeout_ms`, `ccc` prints one note and goes on with what arrived.
+- **Changed: with the bus off, `ccc` still reads other hosts' records.**
+  The *bus* is `ccc`'s publishing of its own state to the broker (`[bus]
+  enabled`). Turning it off now only stops publishing: selection and
+  `ccc budget` still count the other hosts' API-key spend and exhausted
+  flags. If the broker cannot be read, such a host falls back to its own
+  files and `ccc budget` reports `spend: this host only`, as before.
+- **Changed: when this host republishes its budget levels.** With the bus
+  on, this host's per-key spend level and per-profile exhausted flags are
+  now republished once at the start of every `run`, `resume` and `launch`,
+  and by every `ccc budget`, rather than at every account read. `ccc
+  which` no longer publishes them.
+- **New broker topic (additive):** with the bus on, each `ccc` process
+  publishes one non-retained marker on
+  `<prefix>/agents/<publisher>/<host>/sync`, which tells it when the
+  broker has sent everything stored. Broker ACLs that already allow
+  `write <prefix>/agents/<publisher>/#` cover it.
+- **Dependency:** `claude-usage-mqtt-client` and `claude-usage-mqtt-core`
+  move from 0.4.0 to 0.6.0.
+
 ## 0.12.0 — 2026-12-11
 
 - **Fixed: API keys work again for `ccc run` and `ccc resume`.** Since

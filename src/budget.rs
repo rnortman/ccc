@@ -623,9 +623,9 @@ impl BudgetView {
 /// The outcome of reading other hosts' account records, as a view takes it.
 #[derive(Debug, Clone, Copy)]
 pub enum RemoteRead<'a> {
-    /// The bus is off; this host's ledgers are the whole picture.
+    /// This host's ledgers are the whole picture; see [`Remote::Off`].
     Off,
-    /// The bus is on but the broker could not be read.
+    /// This host publishes and the broker could not be read.
     Unavailable,
     /// Every retained account record, read as this host's identity.
     Records(&'a [AccountSpend], &'a Identity),
@@ -728,20 +728,20 @@ pub struct Accounts {
 }
 
 /// Every configured key's view and every configured profile's flags in force
-/// at `now`, from this host's ledgers and limits files and one account read
-/// over `bus`, for selection and `ccc which`. When the broker cannot be read
-/// both are this host's alone; the bus's notes say why. A key view that
-/// cannot be built is reported on stderr and left out.
+/// at `now`, from this host's ledgers and limits files and the account
+/// records in the bus's cache, for selection and `ccc which`. When the broker
+/// cannot be read both are this host's alone; the bus's notes say why. A key
+/// view that cannot be built is reported on stderr and left out.
 pub fn bus_accounts(cfg: &Config, env: &dyn EnvSource, now: Timestamp, bus: &dyn Bus) -> Accounts {
-    // With no key and no profile there is no level to publish and nothing to
-    // read for.
+    // With no key and no profile there is nothing to read for.
     if cfg.claude.api_keys.is_empty() && cfg.claude.profiles.is_empty() {
         return Accounts::default();
     }
     let ledgers = Ledgers::in_env(env);
     let files = limits_files(cfg, &Limits::in_env(env), now);
-    let remote = fetch_remote(cfg, &ledgers, &files, now, bus);
-    let remote = remote_of(&remote, bus);
+    let me = read_identity(cfg, bus);
+    let remote = bus.accounts();
+    let remote = remote_of(&remote, &me);
     Accounts {
         keys: lenient(each_view(cfg, &ledgers, now, remote)),
         flags: flags_in_force(&files, remote.records(), now),
@@ -778,14 +778,24 @@ fn lenient<'a>(
         .collect()
 }
 
-/// The read's outcome, a successful one with the identity it is read as.
-fn remote_of<'a>(remote: &'a Remote, bus: &'a dyn Bus) -> RemoteRead<'a> {
-    match (remote, bus.identity()) {
-        (Remote::Records(records), Some(me)) => RemoteRead::Records(records.as_slice(), me),
-        // Records with no identity to read them as cannot be told apart from
-        // this host's own, so other hosts' spend is unknown.
-        (Remote::Records(_), None) | (Remote::Unavailable(_), _) => RemoteRead::Unavailable,
-        (Remote::Off, _) => RemoteRead::Off,
+/// The identity `bus`'s account records are read as: `cfg`'s, which must be
+/// the one `bus` writes as when it publishes.
+fn read_identity(cfg: &Config, bus: &dyn Bus) -> Identity {
+    let me = crate::bus::identity_of(cfg);
+    debug_assert!(
+        bus.identity().is_none_or(|writes_as| *writes_as == me),
+        "the bus writes as {:?} but reads as {me:?}",
+        bus.identity()
+    );
+    me
+}
+
+/// The read's outcome, a successful one read as `me`.
+fn remote_of<'a>(remote: &'a Remote, me: &'a Identity) -> RemoteRead<'a> {
+    match remote {
+        Remote::Records(records) => RemoteRead::Records(records.as_slice(), me),
+        Remote::Unavailable(_) => RemoteRead::Unavailable,
+        Remote::Off => RemoteRead::Off,
     }
 }
 
@@ -826,26 +836,30 @@ pub fn publish_level(bus: &dyn Bus, name: &str, key: &ApiKeyConfig, ledger: &Led
     }
 }
 
-/// The account read: this host's levels for every key and for every profile
-/// in `files` published first, then every publisher's and host's records,
-/// bounded by `[claude.selection]`'s broker timeout with its quiesce.
-/// [`Remote::Off`] when the bus is.
-fn fetch_remote(
+/// Republishes this host's level for every key and its record of every
+/// profile's flags, so a publish lost earlier is repaired. Once per process
+/// that publishes; nothing when the bus does not.
+pub fn publish_levels(cfg: &Config, env: &dyn EnvSource, now: Timestamp, bus: &dyn Bus) {
+    let Some(me) = bus.identity() else {
+        return;
+    };
+    let files = limits_files(cfg, &Limits::in_env(env), now);
+    put_levels(cfg, &Ledgers::in_env(env), &files, now, me, bus);
+}
+
+/// [`publish_levels`] as `me`, from `ledgers` and the limits `files` already
+/// read.
+fn put_levels(
     cfg: &Config,
     ledgers: &Ledgers,
     files: &BTreeMap<String, LimitsFile>,
     now: Timestamp,
+    me: &Identity,
     bus: &dyn Bus,
-) -> Remote {
-    let Some(me) = bus.identity() else {
-        return Remote::Off;
-    };
-    let sel = &cfg.claude.selection;
-    bus.fetch_accounts(
-        levels(cfg, ledgers, files, now, me),
-        std::time::Duration::from_millis(sel.mqtt_quiesce_ms),
-        std::time::Duration::from_millis(sel.mqtt_timeout_ms),
-    )
+) {
+    for level in levels(cfg, ledgers, files, now, me) {
+        bus.put_account(level);
+    }
 }
 
 /// Each configured key, in name order, with its view or why it has none.
@@ -876,9 +890,10 @@ pub struct BudgetCtx<'a> {
     pub ledgers: &'a Ledgers,
     pub limits: &'a Limits,
     pub now: Timestamp,
-    /// Opens the bus, which is read for other hosts' records and written
-    /// with this host's. Called only when the command names no unknown
-    /// account and a key or a profile is configured.
+    /// Opens the bus, which is read for other hosts' records whether or not
+    /// the bus is on, and written with this host's only when it is. Called
+    /// only when the command names no unknown account and a key or a profile
+    /// is configured.
     pub open_bus: &'a dyn Fn() -> Box<dyn Bus>,
 }
 
@@ -887,10 +902,10 @@ pub struct BudgetCtx<'a> {
 pub const THIS_HOST_ONLY: &str = "spend: this host only";
 
 /// Runs `ccc budget`. With a key or a profile configured every form reads
-/// the broker first, publishing this host's levels as it does, and the two
-/// that change a ledger or a limits file publish the new level. `set` is
-/// refused, exit 1, when the bus is on and the broker cannot be read. The bus
-/// is closed on every exit. Its
+/// the broker first, whether or not the bus is on; with it on, this host's
+/// levels are published first, and the two forms that change a ledger or a
+/// limits file publish the new level. `set` is refused, exit 1, when the bus
+/// is on and the broker cannot be read. The bus is closed on every exit. Its
 /// notes end the report, or go to `err` for `--json` and ahead of an error.
 pub fn budget_with(
     ctx: &BudgetCtx<'_>,
@@ -907,15 +922,18 @@ pub fn budget_with(
         }
         BudgetCommand::Show { .. } => {}
     }
-    // With no key and no profile there is no level to publish and nothing to
-    // read for; only `show` gets here.
+    // With no key and no profile there is nothing to publish or read for;
+    // only `show` gets here.
     if ctx.cfg.claude.api_keys.is_empty() && ctx.cfg.claude.profiles.is_empty() {
         let files = BTreeMap::new();
         return act(ctx, &crate::bus::NoBus, cmd, &Remote::Off, &files, out, err);
     }
     let bus = (ctx.open_bus)();
     let files = limits_files(ctx.cfg, ctx.limits, ctx.now);
-    let remote = fetch_remote(ctx.cfg, ctx.ledgers, &files, ctx.now, bus.as_ref());
+    if let Some(me) = bus.identity() {
+        put_levels(ctx.cfg, ctx.ledgers, &files, ctx.now, me, bus.as_ref());
+    }
+    let remote = bus.accounts();
     let code = act(ctx, bus.as_ref(), cmd, &remote, &files, out, err);
     let notes = bus.close();
     let code = match code {
@@ -989,7 +1007,8 @@ fn act(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32> {
-    let read = remote_of(remote, bus);
+    let me = read_identity(ctx.cfg, bus);
+    let read = remote_of(remote, &me);
     let records = read.records();
     Ok(match cmd {
         BudgetCommand::Show { json } => {
@@ -2005,8 +2024,10 @@ mod tests {
         approx(v["team"].pace_usd, 400.0 * 360.0 / 696.0);
     }
 
+    /// A config with key `team`, reading records as `ccc/atlas`.
     fn config_with(k: &ApiKeyConfig) -> Config {
         let mut cfg = Config::default();
+        cfg.bus.host = Some("atlas".into());
         cfg.claude.api_keys.insert("team".into(), k.clone());
         cfg
     }
@@ -2256,6 +2277,7 @@ mod tests {
         let dir = crate::testutil::TempDir::new("budget");
         let l = Ledgers::at(dir.path().to_path_buf());
         let mut cfg = Config::default();
+        cfg.bus.host = Some("atlas".into());
         cfg.claude.profiles = vec!["team01".into(), "team02".into()];
         Limits::at(l.dir.join("limits"))
             .raise(
@@ -2287,15 +2309,12 @@ mod tests {
         );
         assert!(text.contains("team01: five_hour exhausted since"), "{text}");
         assert!(text.contains("team02: exhausted: no\n"), "{text}");
-        // This host's profile records were put first.
-        match &bus.calls()[0] {
-            Recorded::Fetch(levels) => {
-                let names: Vec<_> = levels.iter().map(|s| s.account.as_str()).collect();
-                assert_eq!(names, vec!["team01", "team02"]);
-                assert!(levels[0].exhausted_buckets.contains_key("fable"));
-            }
-            other => panic!("{other:?}"),
-        }
+        // This host's profile records were put before the read.
+        let levels = bus.puts();
+        let names: Vec<_> = levels.iter().map(|s| s.account.as_str()).collect();
+        assert_eq!(names, vec!["team01", "team02"]);
+        assert!(levels[0].exhausted_buckets.contains_key("fable"));
+        assert_eq!(bus.calls()[2], Recorded::Accounts);
 
         let (_, json, _) = run_on(&cfg, &l, &bus, BudgetCommand::Show { json: true });
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -2353,14 +2372,8 @@ mod tests {
         let file = limits.try_read("team01", ts(NOW)).unwrap();
         assert!(file.buckets.is_empty());
         assert_eq!(file.cleared_at, Some(ts(NOW)));
-        let put = bus
-            .calls()
-            .into_iter()
-            .find_map(|c| match c {
-                Recorded::PutAccount(s) => Some(*s),
-                _ => None,
-            })
-            .unwrap();
+        // The last put is the clear's; the levels went before the read.
+        let put = bus.puts().pop().unwrap();
         assert_eq!(
             (put.account.as_str(), put.cleared_at),
             ("team01", Some(ts(NOW)))
@@ -2490,15 +2503,14 @@ mod tests {
         );
         assert!(!text.contains(THIS_HOST_ONLY), "{text}");
         let calls = bus.calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls.len(), 3, "{calls:?}");
         match &calls[0] {
-            Recorded::Fetch(levels) => {
-                assert_eq!(levels.len(), 1);
-                assert_eq!((levels[0].host.as_str(), levels[0].usd), ("atlas", 10.0));
+            Recorded::PutAccount(level) => {
+                assert_eq!((level.host.as_str(), level.usd), ("atlas", 10.0));
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(calls[1], Recorded::Close);
+        assert_eq!(calls[1..], [Recorded::Accounts, Recorded::Close]);
 
         let (_, json, _) = run_on(&cfg, &l, &bus, BudgetCommand::Show { json: true });
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -2528,10 +2540,9 @@ mod tests {
         assert!(err.contains("the broker could not be read"), "{err}");
         assert!(out.contains("(the broker could not be read)"), "{out}");
         assert_eq!(l.read("team", &k, ts(NOW)).unwrap().adjust_usd, 0.0);
-        assert!(!down
-            .calls()
-            .iter()
-            .any(|c| matches!(c, Recorded::PutAccount(_))));
+        // Only the level put before the read: the refused `set` puts none.
+        let puts: Vec<_> = down.puts().into_iter().map(|s| s.usd).collect();
+        assert_eq!(puts, [10.0]);
 
         let up = Arc::new(RecordingBus::new(
             "ccc",
@@ -2541,11 +2552,7 @@ mod tests {
         let (code, out, _) = run_on(&cfg, &l, &up, set());
         assert_eq!(code, 0);
         assert!(out.contains("correction $60.00"), "{out}");
-        let put = up.calls().into_iter().find_map(|c| match c {
-            Recorded::PutAccount(s) => Some(*s),
-            _ => None,
-        });
-        assert_eq!(put.map(|s| s.usd), Some(70.0));
+        assert_eq!(up.puts().pop().map(|s| s.usd), Some(70.0));
     }
 
     #[test]
@@ -2612,10 +2619,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(out.contains("is ahead of this host's clock"), "{out}");
         assert!(out.ends_with("published to the broker\n"), "{out}");
-        let put = bus.calls().into_iter().find_map(|c| match c {
-            Recorded::PutAccount(s) => Some(*s),
-            _ => None,
-        });
+        let put = bus.puts().pop();
         assert_eq!(
             put.and_then(|s| s.cleared_at),
             Some(ts("2026-11-10T14:05:01Z"))
@@ -2675,13 +2679,8 @@ mod tests {
         let v = &views["team"];
         assert_eq!((v.spent_usd, v.local_usd, v.remote), (405.0, 10.0, true));
         assert!(!v.in_budget(), "{v:?}");
-        match over.calls().as_slice() {
-            [Recorded::Fetch(levels)] => {
-                assert_eq!(levels.len(), 1);
-                assert_eq!((levels[0].host.as_str(), levels[0].usd), ("atlas", 10.0));
-            }
-            other => panic!("{other:?}"),
-        }
+        // The read publishes nothing.
+        assert_eq!(over.calls(), [Recorded::Accounts]);
 
         let flag = RecordingBus::new(
             "ccc",
@@ -2753,15 +2752,9 @@ mod tests {
             vec!["fable", "five_hour"]
         );
         assert!(read.flags["team02"].is_empty(), "{read:?}");
-        match bus.calls().as_slice() {
-            [Recorded::Fetch(levels)] => {
-                let names: Vec<_> = levels.iter().map(|s| s.account.as_str()).collect();
-                assert_eq!(names, vec!["team", "team01", "team02"]);
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(bus.calls(), [Recorded::Accounts]);
 
-        // With the bus off the flags are this host's alone.
+        // With the broker not read the flags are this host's alone.
         let read = bus_accounts(&cfg, &env, ts(NOW), &crate::bus::NoBus);
         assert_eq!(
             read.flags["team01"].keys().collect::<Vec<_>>(),
@@ -2784,16 +2777,112 @@ mod tests {
     }
 
     #[test]
-    fn remote_read_without_identity_is_unavailable() {
-        let bus = crate::bus::NoBus;
-        assert!(matches!(remote_of(&Remote::Off, &bus), RemoteRead::Off));
+    fn a_remote_read_is_read_as_the_given_identity() {
+        let me = me();
+        assert!(matches!(remote_of(&Remote::Off, &me), RemoteRead::Off));
+        let records = Remote::Records(vec![spend("ccc", "zeus", "2026-11", 1.0)]);
+        match remote_of(&records, &me) {
+            RemoteRead::Records(r, who) => assert_eq!((r.len(), who), (1, &me)),
+            _ => panic!("records are read as the identity"),
+        }
         assert!(matches!(
-            remote_of(&Remote::Records(Vec::new()), &bus),
+            remote_of(&Remote::Unavailable("down".into()), &me),
             RemoteRead::Unavailable
         ));
-        assert!(matches!(
-            remote_of(&Remote::Unavailable("down".into()), &bus),
-            RemoteRead::Unavailable
-        ));
+    }
+
+    #[test]
+    fn publish_levels_puts_every_key_and_profile_and_nothing_without_an_identity() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let env: BTreeMap<String, String> = [(
+            "XDG_STATE_HOME".to_string(),
+            dir.path().display().to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let k = key("UTC");
+        let mut cfg = config_with(&k);
+        cfg.claude.api_keys.insert("lab".into(), k.clone());
+        cfg.claude.profiles = vec!["team01".into(), "team02".into()];
+        Ledgers::in_env(&env)
+            .charge("team", &k, ts(NOW), Some(10.0))
+            .unwrap();
+
+        let bus = RecordingBus::new("ccc", "atlas", Remote::Records(Vec::new()));
+        publish_levels(&cfg, &env, ts(NOW), &bus);
+        let puts: Vec<_> = bus
+            .puts()
+            .into_iter()
+            .map(|s| (s.account, s.host, s.usd))
+            .collect();
+        assert_eq!(
+            puts,
+            [
+                ("lab".to_string(), "atlas".to_string(), 0.0),
+                ("team".to_string(), "atlas".to_string(), 10.0),
+                ("team01".to_string(), "atlas".to_string(), 0.0),
+                ("team02".to_string(), "atlas".to_string(), 0.0),
+            ]
+        );
+        // Publishing reads nothing.
+        assert_eq!(bus.calls().len(), 4);
+
+        let reading = RecordingBus::reading(Remote::Records(Vec::new()));
+        publish_levels(&cfg, &env, ts(NOW), &reading);
+        assert!(reading.calls().is_empty());
+    }
+
+    #[test]
+    fn a_bus_that_does_not_publish_still_counts_other_hosts_and_skips_its_own() {
+        let dir = crate::testutil::TempDir::new("budget");
+        let env: BTreeMap<String, String> = [(
+            "XDG_STATE_HOME".to_string(),
+            dir.path().display().to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let k = key("UTC");
+        let cfg = config_with(&k);
+        let l = Ledgers::in_env(&env);
+        l.charge("team", &k, ts(NOW), Some(10.0)).unwrap();
+        let records = Remote::Records(vec![
+            // This host's record from a time its bus was on: its ledger
+            // counts instead.
+            spend("ccc", "atlas", "2026-11", 999.0),
+            spend("ccc", "zeus", "2026-11", 30.0),
+        ]);
+
+        let bus = RecordingBus::reading(records.clone());
+        let v = &bus_accounts(&cfg, &env, ts(NOW), &bus).keys["team"];
+        assert_eq!((v.spent_usd, v.local_usd, v.remote), (40.0, 10.0, true));
+
+        let bus = Arc::new(RecordingBus::reading(records));
+        let (code, text, _) = run_on(&cfg, &l, &bus, BudgetCommand::Show { json: false });
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("spent $40.00 of $420.00 (this host $10.00)"),
+            "{text}"
+        );
+        assert!(!text.contains(THIS_HOST_ONLY), "{text}");
+        assert_eq!(bus.calls(), [Recorded::Accounts, Recorded::Close]);
+
+        // A broker it cannot read leaves it on this host's files, and `set`
+        // goes ahead.
+        let off = Arc::new(RecordingBus::reading(Remote::Off));
+        let (code, text, _) = run_on(&cfg, &l, &off, BudgetCommand::Show { json: false });
+        assert_eq!(code, 0);
+        assert!(text.contains(THIS_HOST_ONLY), "{text}");
+        let (code, out, _) = run_on(
+            &cfg,
+            &l,
+            &off,
+            BudgetCommand::Set {
+                name: "team".into(),
+                reading: spent(100.0),
+            },
+        );
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("spent set to $100.00"), "{out}");
+        assert!(off.puts().is_empty());
     }
 }

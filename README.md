@@ -325,8 +325,6 @@ reserve_general_for_fable = true
 stage_order = ["quota", "api-key", "fable-reserve"]   # or ["quota", "fable-reserve", "api-key"]
 interactive_reserve_profiles = []   # profiles that may hold the interactive reserve; empty: off
 interactive_reserve_pct = 15.0      # points of one account's general bucket; > 0 and <= 100
-mqtt_quiesce_ms = 1500
-mqtt_timeout_ms = 8000      # bounds the whole read: connect, fetch, disconnect
 
 [claude.selection.profile.work]   # per-profile override; every key optional, empty by default
 five_hour_knee_pct = 60.0   # ramp from util5 40
@@ -350,6 +348,7 @@ pace_end_earlier_h = 0.0    # 0 <= h < 672; the pace line reaches the budget thi
 
 [mqtt]                      # absent: the usage client's own config discovery
 config = "~/.config/claude-usage-mqtt/config.toml"
+timeout_ms = 3000           # > 0; the most the first read waits for the connection and the broker's retained data
 
 [bus]                       # publishing to the agent tree; see "Bus"
 enabled = false
@@ -518,8 +517,8 @@ The variable's behaviour was checked against Claude Code 2.1.332.
 A non-empty `profiles` list turns on everything that follows. With a profile,
 under either `auth`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
 `CLAUDE_CODE_USE_*` are removed from the child as well, without a note. For a
-Claude run without `--profile`, `ccc` reads the retained
-`claude/usage/#` snapshots once and scores every configured profile that has a
+Claude run without `--profile`, `ccc` reads the `claude/usage/#` snapshots
+from its broker connection and scores every configured profile that has a
 local credential:
 
 ```
@@ -881,7 +880,7 @@ window spent (below):
 The flag records the time, the invocation id, the message, the reset time as
 `until` and the limit type, and expires at `until` by itself. A refusal with
 no future reset time, or one recognised only by its message, is handed off,
-and `ccc` reads usage once:
+and `ccc` checks the profile's current usage reading:
 
 - If the bucket's weekly window reads 99.9 % or more and publishes a reset
   still ahead, that bucket is flagged until that reset, with `<profile> was
@@ -984,15 +983,16 @@ file present, `models` matching — a model `ahead_models` matches but `models`
 does not never goes to the key), is in budget, and is **under its pace line**:
 its spent figure across every host is below the line. With the bus on and the
 broker unreadable, the other hosts' spend is unknown and the stage passes the
-key over; with the bus off the host's own ledger is the whole picture. The
-note reads `API key <name> takes <model> ahead of quota: $<spent> of $<pace>
-pace line ($<budget> budget, line ends <time>)`. This stage spends money:
-for an `ahead_models` model, on every selection while the all-hosts spend is
-below the line, even with every profile full of quota. It reads no usage data,
-so it decides the same when the broker or the usage daemon is down. A
-continuation after a usage limit and every `ccc resume` turn go through it
-too, so a session moves to the key while it is under its line and back to a
-profile when it is over. Selection for `ccc launch` never runs it.
+key over; with the bus off and the broker unreadable, the host's own ledger
+is the whole picture. The note reads `API key <name> takes <model> ahead of
+quota: $<spent> of $<pace> pace line ($<budget> budget, line ends <time>)`.
+This stage spends money: for an `ahead_models` model, on every selection
+while the all-hosts spend is below the line, even with every profile full of
+quota. It reads no usage data, so it decides the same when the broker or the
+usage daemon is down. A continuation after a usage limit and every
+`ccc resume` turn go through it too, so a session moves to the key while it
+is under its line and back to a profile when it is over. Selection for
+`ccc launch` never runs it.
 
 As a last resort the pace line does not apply. In the `api-key` stage a key
 is taken whenever it is in budget, for any model its `models` match, with or
@@ -1137,6 +1137,7 @@ bus is not tested against a real broker. Run these once with your own key:
 | A2, the refusal message (the spend-limit refusal only) | In the Platform console set the key's or workspace's spend limit below its current usage; `ccc run <agent> --profile <key> "say hi"`; `ccc budget` | The turn is refused, in one of two ways. Exit 4, and `ccc budget` shows the key exhausted with the Platform's message: a configured pattern matches the spend-limit refusal. Or exit 1 with the Platform's message on stderr: none does yet | On exit 1: add a glob matching that message to the key's `exhausted_patterns`, beside what is there and not in place of it, and run again; it should now be exit 4. A turn that succeeds confirms nothing: the limit has not taken effect. Afterwards raise the limit back to the value you keep and `ccc budget clear <key>` |
 | A3, the estimate against the bill | After a few dozen key turns: `ccc budget`, beside the console's month-to-date figure for the key | The two agree within a few percent | `ccc budget set <key> --remaining <console figure> --at <when you read it>` (or `--spent` with the console's month-to-date spend), and raise the key's `reserve_usd` to cover the drift seen |
 | The bus on your broker | With `[bus] enabled`: `mosquitto_sub -v -t '<prefix>/agents/#'` in one terminal, `ccc run …` in another; then `kill -9` a running `ccc` | The session record appears and is republished about every 30 seconds; the `ended` event; the retained record withdrawn; after the kill, a new subscriber no longer receives the record within 90 seconds; no refusal note on stderr | A refusal note: the broker user lacks write on `<prefix>/agents/<publisher>/#` (the ACL lines in "Bus"). A record that never expires: the broker does not honour MQTT 5 message expiry |
+| One connection, no wait | With a local mosquitto run with `-v` and a running usage daemon: `time ccc which <type>`, once with `[bus] enabled` and once without; then stop mosquitto and time it again | One `New client connected` line per `ccc` process; no "still arriving" note; each run with the broker up takes no more than tens of milliseconds longer than the run with it stopped (whose connection is refused at once) | Two connections, the note, or a difference of 100 ms or more: the first read is not ending on the broker's retained data |
 
 Set a spend limit on the key or its workspace in the Platform console, and
 keep it: without one the Platform may bill overage instead of refusing a
@@ -1259,11 +1260,10 @@ top-up: it sets this host's `cleared_at`, which outranks every older flag on
 every host; when another host's flag is ahead of this host's clock it clears
 one second past that flag and says so. All three publish this host's level
 when the bus is enabled, and `clear` reports whether the publish reached the
-broker. With the bus off, or the broker unreadable, the report ends `spend:
-this host only`. `ccc budget` lists, by publisher and host, every record it
-ignored for being from another month: publishers of one key must agree on its
-`reset_tz`. With no key configured it says so, lists the profiles, and exits
-0.
+broker. With the broker unreadable, the report ends `spend: this host only`.
+`ccc budget` lists, by publisher and host, every record it ignored for being
+from another month: publishers of one key must agree on its `reset_tz`. With
+no key configured it says so, lists the profiles, and exits 0.
 
 A profile's exhausted flags (see "Usage limits") live in one file per profile
 and host, `<state home>/ccc/limits/<profile>.json`, written under a lock
@@ -1307,8 +1307,12 @@ record, and the fix is one more glob in `exhausted_patterns`.
 ## Bus
 
 With `[bus] enabled`, every `ccc run`, `resume` and `launch` publishes what it
-is doing into the **agent tree** on the usage broker, and the budget read
-sums every host's spend on a key. The tree is defined by
+is doing into the **agent tree** on the usage broker. The budget read sums
+every host's spend on a key whether or not the bus is enabled. Every `ccc`
+process that needs the broker opens one connection, used for the usage
+readings and every host's account records. It caches every topic it reads
+and never reads one from the server twice. The bus switch decides only
+whether `ccc` publishes. The tree is defined by
 [claude-usage-mqtt](https://github.com/rnortman/claude-usage-mqtt) — its
 README's "The agent tree" section is the schema — under the same
 `topic_prefix` as the usage data, and the bus takes its broker settings from
@@ -1316,11 +1320,10 @@ the same `[mqtt] config`.
 
 ```toml
 [bus]
-enabled = true              # default false: no connection, nothing published
+enabled = true              # default false: nothing published
 publisher = "ccc"           # default "ccc"; [A-Za-z0-9._-]; the <publisher> topic segment
 host = "atlas"              # default: the hostname, other characters replaced by '_'
 prompt_chars = 0            # default 0; N > 0 publishes the prompt's first N characters as `title`
-connect_timeout_ms = 3000   # > 0
 flush_timeout_ms = 2000     # > 0; the most a clean exit waits for queued publishes
 ```
 
@@ -1343,12 +1346,13 @@ Per invocation `ccc` publishes, under `<prefix>/agents/<publisher>/<host>/`:
   withdrawn.
 - `account/<key>` for each API key, retained without expiry: this host's
   month-to-date figure, turns, unmeasured turns, budget, exhausted flag and
-  clear — after every charge, every flag, every `ccc budget` and every account
-  read.
+  clear — after every charge, every flag, every `ccc budget` and the start of
+  every `run`, `resume` and `launch`.
 - `account/<profile>` for each subscription profile, retained without expiry:
   a `subscription` record with period `-` and `usd` 0 carrying this host's
   exhausted flags by bucket (`exhausted_buckets`) and its clear — after every
-  flag, every clear, every `ccc budget` and every account read. A host on
+  flag, every clear, every `ccc budget` and the start of every `run`, `resume`
+  and `launch`. A host on
   `ccc` 0.5.1 or earlier neither publishes nor honours profile flags. With
   the bus enabled, a profile name must be topic-safe (letters, digits, `.`,
   `_`, `-`), or the config is refused.
@@ -1359,7 +1363,9 @@ state directory. Every host needs a distinct `host`: two hosts publishing the
 same name overwrite each other's spend and the total under-counts.
 
 The broker user needs read on `<prefix>/#` and write on
-`<prefix>/agents/<publisher>/#`. With mosquitto:
+`<prefix>/agents/<publisher>/#`. The write covers each process's non-retained
+`<prefix>/agents/<publisher>/<host>/sync` marker, which it publishes to itself
+to find the end of the broker's retained data. With mosquitto:
 
 ```
 user ccc
@@ -1375,16 +1381,16 @@ ACL for <prefix>/agents/<publisher>/#` — on stderr and in the end record's
 warnings for `run`, `resume` and `launch`, on stderr for `ccc which`, and as
 a line of `ccc budget`'s report.
 
-Nothing here can block a spawn. The connection is made in the background; a
-broker that has not answered within `connect_timeout_ms` costs one note and
-the bus is off for the rest of that process, with budgets read from this
-host's ledgers and limits files alone. A clean exit waits at most
-`flush_timeout_ms` for queued publishes. An account read — this host's levels
-for every key and profile published first, then one retained read of every
-host's — is bounded by `[claude.selection] mqtt_timeout_ms` and ends on
-`mqtt_quiesce_ms`. Every selection with a key or a profile configured makes
-one, a limit continuation included, as do `ccc which` and `ccc budget`; its
-key budgets and profile flags are resolved at the read's own clock.
+Nothing here can block a spawn. The connection is opened at process start,
+in the background. The first read waits until the broker has delivered its
+retained data — the usage daemon's status message or, with the bus on,
+`ccc`'s own sync marker — normally a few milliseconds on a local broker, and
+never longer than `[mqtt] timeout_ms` from the open. Later reads are answered
+from the cache at once; a limit continuation's key budgets and profile flags
+are resolved at its own clock. A connection not up by then costs one note with
+the bus on, and the rest of the process runs without broker data, with
+budgets read from this host's ledgers and limits files alone. A clean exit
+waits at most `flush_timeout_ms` for queued publishes.
 Nothing in `ccc` reads the session records yet; they are there for dashboards
 and other tools.
 
