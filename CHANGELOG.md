@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.0 — 2026-12-11
+
 - **Fixed: API keys work again for `ccc run` and `ccc resume`.** Since
   0.8.0, one-shot Claude children have run with
   `CLAUDE_CODE_ENTRYPOINT=ccc`, and Claude Code does not use an API key
