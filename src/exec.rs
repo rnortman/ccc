@@ -349,6 +349,8 @@ where
         passthrough: vec![],
         fork: false,
         cache_ttl_arg: cache_ttl,
+        prior_trace: None,
+        prior_inv: None,
     };
     let completion =
         audited_with_recorder_in(
@@ -706,12 +708,63 @@ fn fork_collision_warning(mode: &Mode, reported: Option<&str>) -> Option<String>
     }
 }
 
+/// A resume argument resolved to its session, with the trace and invocation
+/// that last held that session according to its record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedResume {
+    session: String,
+    prior: Option<(String, String)>,
+}
+
+impl ResolvedResume {
+    /// The trace a resume of this session joins: the prior holder's trace,
+    /// when the resume is not a fork, runs from a plain shell, and that
+    /// trace's file exists.
+    ///
+    /// The record is read before the prologue takes the session lock, so a
+    /// resume that starts and finishes inside that window can leave `prior`
+    /// naming the holder before it; this resume then lands in that holder's
+    /// trace. Admission still refuses overlapping holders.
+    fn join_trace(&self, env: &dyn EnvSource, fork: bool) -> Option<String> {
+        if fork || audit::inherited_lineage(env) != audit::InheritedLineage::Absent {
+            return None;
+        }
+        let (trace, _) = self.prior.as_ref()?;
+        audit::path_for(&Recorder::dir_in(env), trace)
+            .ok()?
+            .is_file()
+            .then(|| trace.clone())
+    }
+}
+
+/// The trace and invocation `session`'s record names as its last holder,
+/// when the record loads and both ids are UUIDs. Read-only and silent: the
+/// prologue's own load reports a record that fails to load.
+fn prior_holder(env: &dyn EnvSource, session: &str) -> Option<(String, String)> {
+    let record = session::load_from(&session::sessions_dir_in(env), session).ok()?;
+    let (trace, inv) = record.holder().ok().flatten()?;
+    Some((trace.to_string(), inv.to_string()))
+}
+
+/// Maps a resume argument to the harness session it names and that
+/// session's last recorded holder. Nothing is locked, written or launched.
+fn resolve_resume_arg(
+    env: &dyn EnvSource,
+    arg: &str,
+    err: &mut dyn Write,
+) -> Result<ResolvedResume> {
+    let session = resolve_resume_session(env, arg, err)?;
+    let prior = prior_holder(env, &session);
+    Ok(ResolvedResume { session, prior })
+}
+
 /// Maps a resume argument to the harness session ID it names. An argument
 /// with a directory entry at its session-record path is that session; with
-/// no entry there, it is a trace selector naming its root's session. Nothing
-/// is locked, written or launched.
-fn resolve_resume_arg(env: &dyn EnvSource, arg: &str, err: &mut dyn Write) -> Result<String> {
-    let path = session::path_in(&session::sessions_dir_in(env), arg)?;
+/// no entry there, it is a trace prefix naming its origin root's session, or
+/// else a prefix of an invocation id or a session record's id.
+fn resolve_resume_session(env: &dyn EnvSource, arg: &str, err: &mut dyn Write) -> Result<String> {
+    let sessions_dir = session::sessions_dir_in(env);
+    let path = session::path_in(&sessions_dir, arg)?;
     match std::fs::symlink_metadata(&path) {
         Ok(_) => return Ok(arg.to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -719,17 +772,18 @@ fn resolve_resume_arg(env: &dyn EnvSource, arg: &str, err: &mut dyn Write) -> Re
             return Err(e).with_context(|| format!("checking session record {}", path.display()))
         }
     }
-    let trace = crate::audit_view::resolve_root_session(&Recorder::dir_in(env), arg, err)
-        .with_context(|| {
-            format!(
-                "no session record at {}; looking {arg:?} up as an audit trace prefix",
-                path.display()
-            )
-        })?;
-    match trace {
+    let found =
+        crate::audit_view::resolve_log_id(&Recorder::dir_in(env), &sessions_dir, arg, err)
+            .with_context(|| {
+                format!(
+                    "no session record at {}; looking {arg:?} up as an audit trace, invocation or session prefix",
+                    path.display()
+                )
+            })?;
+    match found {
         Some(id) => Ok(id),
         None => bail!(
-            "unknown session id {arg:?} (no record at {}) and no audit trace matches {arg:?}",
+            "unknown session id {arg:?} (no record at {}), no audit trace matches {arg:?}, and no invocation or session id starts with {arg:?}",
             path.display()
         ),
     }
@@ -784,8 +838,9 @@ where
     L: FnOnce() -> Result<Config>,
 {
     let resolved = resolve_resume_arg(env, session_id, diagnostics)?;
-    let session_id = resolved.as_str();
-    let recorder = Recorder::new(env)?;
+    let session_id = resolved.session.as_str();
+    let recorder = Recorder::new_joining(env, resolved.join_trace(env, fork).as_deref())?;
+    let (prior_trace, prior_inv) = resolved.prior.clone().unzip();
     let prompt_result = prompt_text_from(positional, prompt_file, input);
     let start = StartPayload {
         pid: std::process::id(),
@@ -802,6 +857,8 @@ where
         passthrough: vec![],
         fork,
         cache_ttl_arg: cache_ttl,
+        prior_trace,
+        prior_inv,
     };
     let completion =
         audited_with_recorder_in(
@@ -1251,18 +1308,23 @@ where
     L: FnOnce() -> Result<Config>,
 {
     let resolved;
-    let target = match target {
+    let (target, join, prior) = match target {
         LaunchTarget::Resume { id, fork } => {
             resolved = resolve_resume_arg(env, id, diagnostics)?;
-            LaunchTarget::Resume {
-                id: resolved.as_str(),
-                fork,
-            }
+            (
+                LaunchTarget::Resume {
+                    id: resolved.session.as_str(),
+                    fork,
+                },
+                resolved.join_trace(env, fork),
+                resolved.prior.clone(),
+            )
         }
-        other => other,
+        other => (other, None, None),
     };
-    let recorder = Recorder::new(env)?;
-    let start = launch_start(target, profile, cache_ttl, &passthrough);
+    let recorder = Recorder::new_joining(env, join.as_deref())?;
+    let mut start = launch_start(target, profile, cache_ttl, &passthrough);
+    (start.prior_trace, start.prior_inv) = prior.unzip();
     let completion = audited_with_recorder_in(recorder, start, env, load_config, |ctx| {
         launch_with_ctx(
             ctx,
@@ -1314,6 +1376,8 @@ fn launch_start(
         passthrough: passthrough.to_vec(),
         fork,
         cache_ttl_arg: cache_ttl,
+        prior_trace: None,
+        prior_inv: None,
     }
 }
 
@@ -2804,14 +2868,11 @@ fn recorded_owner(
     ctx: &Ctx,
     record: &SessionRecord,
 ) -> Result<Option<(String, crate::procs::ProcId)>> {
-    let (Some(trace), Some(inv)) = (record.trace.as_deref(), record.inv.as_deref()) else {
+    let Some((trace, inv)) = record.holder()? else {
         return Ok(None);
     };
-    Uuid::parse_str(trace).context("invalid session trace backlink")?;
-    Uuid::parse_str(inv).context("invalid session invocation backlink")?;
     let dir = Recorder::dir_in(ctx.env);
-    let path = dir.join(format!("{trace}.jsonl"));
-    if !path.is_file() {
+    if !audit::path_for(&dir, trace)?.is_file() {
         return Ok(None);
     }
     let records = audit::read_trace(&dir, trace)?;
@@ -5105,6 +5166,8 @@ mod tests {
         f.audit
             .start(StartPayload {
                 cache_ttl_arg: None,
+                prior_trace: None,
+                prior_inv: None,
                 pid: std::process::id(),
                 cmd: AuditCommand::Launch,
                 agent: Some("explorer".into()),
@@ -5141,6 +5204,8 @@ mod tests {
         f.audit
             .start(StartPayload {
                 cache_ttl_arg: None,
+                prior_trace: None,
+                prior_inv: None,
                 pid: std::process::id(),
                 cmd: AuditCommand::Run,
                 agent: Some("explorer".into()),
@@ -5163,6 +5228,8 @@ mod tests {
         f.audit
             .start(StartPayload {
                 cache_ttl_arg: None,
+                prior_trace: None,
+                prior_inv: None,
                 pid: std::process::id(),
                 cmd: AuditCommand::Resume,
                 agent: None,
@@ -5205,6 +5272,18 @@ mod tests {
         let dir = Recorder::dir_in(env);
         let index = audit::read_index(&dir).unwrap().pop().unwrap();
         audit::read_trace(&dir, &index.trace).unwrap()
+    }
+
+    /// The records of the latest indexed invocation alone, which may share
+    /// its trace with the invocations its resume joined.
+    fn latest_root_records(env: &BTreeMap<String, String>) -> Vec<audit::Record> {
+        let dir = Recorder::dir_in(env);
+        let index = audit::read_index(&dir).unwrap().pop().unwrap();
+        audit::read_trace(&dir, &index.trace)
+            .unwrap()
+            .into_iter()
+            .filter(|r| crate::audit_view::record_inv(r) == index.inv)
+            .collect()
     }
 
     #[cfg(unix)]
@@ -7692,6 +7771,8 @@ mod tests {
         recorder
             .start(StartPayload {
                 cache_ttl_arg: None,
+                prior_trace: None,
+                prior_inv: None,
                 pid: supervisor_identity.pid,
                 cmd: audit::Command::Run,
                 agent: Some("explorer".into()),
@@ -8629,6 +8710,8 @@ mod tests {
     fn bus_start(f: &Fixture, prompt: &str) -> StartPayload {
         let start = StartPayload {
             cache_ttl_arg: None,
+            prior_trace: None,
+            prior_inv: None,
             pid: std::process::id(),
             cmd: AuditCommand::Run,
             agent: Some("explorer".into()),
@@ -8903,6 +8986,8 @@ mod tests {
 
         let start = StartPayload {
             cache_ttl_arg: None,
+            prior_trace: None,
+            prior_inv: None,
             pid: std::process::id(),
             cmd: AuditCommand::Run,
             agent: Some("explorer".into()),
@@ -10115,10 +10200,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     const SUBAGENT_TTL_VAR: &str = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL";
 
-    /// The newest trace's start-record flag and spawn-record TTL.
+    /// The latest indexed invocation's start-record flag and spawn-record TTL.
     #[cfg(unix)]
     fn latest_cache_ttls(env: &BTreeMap<String, String>) -> (Option<CacheTtl>, Option<CacheTtl>) {
-        let records = latest_records(env);
+        let records = latest_root_records(env);
         let start = records
             .iter()
             .find_map(|r| match r {
@@ -10132,7 +10217,7 @@ mod tests {
     /// The main and subagent TTLs of the latest invocation's spawn record.
     #[cfg(unix)]
     fn latest_spawn_ttls(env: &BTreeMap<String, String>) -> (Option<CacheTtl>, Option<CacheTtl>) {
-        latest_records(env)
+        latest_root_records(env)
             .iter()
             .find_map(|r| match r {
                 audit::Record::Spawn(s) => {
@@ -11324,6 +11409,8 @@ mod tests {
         f.audit
             .start(StartPayload {
                 cache_ttl_arg: None,
+                prior_trace: None,
+                prior_inv: None,
                 pid: std::process::id(),
                 cmd: AuditCommand::Launch,
                 agent: None,
@@ -13458,6 +13545,8 @@ mod tests {
     fn start_payload_for_test(cmd: AuditCommand) -> StartPayload {
         StartPayload {
             cache_ttl_arg: None,
+            prior_trace: None,
+            prior_inv: None,
             pid: std::process::id(),
             cmd,
             agent: Some("explorer".into()),
@@ -14405,6 +14494,19 @@ mod tests {
         })
     }
 
+    /// The start record of a `resume --fork` of session `source`.
+    fn fork_record(ts: &str, inv: &str, parent: Option<&str>, source: &str) -> audit::Record {
+        let mut payload = start_payload_for_test(AuditCommand::Resume);
+        payload.fork = true;
+        payload.session = Some(source.into());
+        audit::Record::Start(audit::StartRecord {
+            ts: test_ts(ts),
+            inv: inv.into(),
+            parent: parent.map(str::to_string),
+            payload,
+        })
+    }
+
     fn session_record(ts: &str, inv: &str, session: &str) -> audit::Record {
         audit::Record::Session(audit::SessionRecord {
             ts: test_ts(ts),
@@ -14425,6 +14527,12 @@ mod tests {
 
     /// Appends an index line naming `inv` as `trace`'s root to `audit_dir`.
     fn append_index_line(audit_dir: &Path, trace: &str, inv: &str) {
+        append_index(audit_dir, trace, inv, false);
+    }
+
+    /// Appends an origin (`joined` false) or joined index line for `inv` to
+    /// `audit_dir`.
+    fn append_index(audit_dir: &Path, trace: &str, inv: &str, joined: bool) {
         let line = audit::IndexLine {
             trace: trace.into(),
             ts: test_ts("2026-01-01T00:00:00Z"),
@@ -14439,6 +14547,7 @@ mod tests {
             agents_config_exists: true,
             env: BTreeMap::new(),
             env_other: vec![],
+            joined,
         };
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -14471,7 +14580,7 @@ mod tests {
     }
 
     fn resolve_arg(env: &BTreeMap<String, String>, arg: &str) -> Result<String> {
-        resolve_resume_arg(env, arg, &mut Vec::new())
+        resolve_resume_arg(env, arg, &mut Vec::new()).map(|r| r.session)
     }
 
     #[test]
@@ -14551,7 +14660,7 @@ mod tests {
             "{e}"
         );
         assert!(
-            e.contains("looking \"missing\" up as an audit trace prefix"),
+            e.contains("looking \"missing\" up as an audit trace, invocation or session prefix"),
             "{e}"
         );
         assert!(
@@ -14572,6 +14681,243 @@ mod tests {
         assert_eq!(resolve_arg(&env, &TRACE_A[..8]).unwrap(), TRACE_B);
     }
 
+    const CHILD_INV: &str = "c1c1c1c1-5555-4555-8555-555555555555";
+    const JOINED_INV: &str = "e0e0e0e0-6666-4666-8666-666666666666";
+
+    /// A state home whose trace `TRACE_A` has origin root `TRACE_A` (session
+    /// `origin-session`), a child `CHILD_INV`, a joined root `JOINED_INV`
+    /// holding another session, a sessionless child, a fork of
+    /// `origin-session` that reported its new session and one that reported
+    /// none; trace `TRACE_B` holds invocations whose ids collide by prefix;
+    /// the sessions directory holds records some of which match those
+    /// prefixes.
+    fn prefix_env(label: &str) -> (TempDir, BTreeMap<String, String>) {
+        let dir = TempDir::new(label);
+        let env = BTreeMap::from([(
+            "XDG_STATE_HOME".to_string(),
+            dir.path().join("state").display().to_string(),
+        )]);
+        let audit_dir = Recorder::dir_in(&env);
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let t = |s: u32| format!("2026-01-01T00:00:{s:02}Z");
+        write_audit_trace(
+            &audit_dir,
+            TRACE_A,
+            &[
+                start_record(&t(0), TRACE_A, None),
+                session_record(&t(1), TRACE_A, "origin-session"),
+                start_record(&t(2), CHILD_INV, Some(TRACE_A)),
+                session_record(&t(3), CHILD_INV, "c1c1c1c1-sess"),
+                start_record(&t(4), JOINED_INV, None),
+                session_record(&t(5), JOINED_INV, "joined-session"),
+                start_record(
+                    &t(6),
+                    "d0d0d0d0-7777-4777-8777-777777777777",
+                    Some(JOINED_INV),
+                ),
+                start_record(
+                    &t(7),
+                    "9a9a9a9a-7777-4777-8777-777777777777",
+                    Some(JOINED_INV),
+                ),
+                fork_record(
+                    &t(8),
+                    "f0f0f0f0-8888-4888-8888-888888888888",
+                    Some(JOINED_INV),
+                    "origin-session",
+                ),
+                session_record(
+                    &t(9),
+                    "f0f0f0f0-8888-4888-8888-888888888888",
+                    "fade0000-sess",
+                ),
+                fork_record(
+                    &t(10),
+                    "f1f1f1f1-8888-4888-8888-888888888888",
+                    Some(JOINED_INV),
+                    "origin-session",
+                ),
+            ],
+        );
+        append_index(&audit_dir, TRACE_A, TRACE_A, false);
+        append_index(&audit_dir, TRACE_A, JOINED_INV, true);
+        write_audit_trace(
+            &audit_dir,
+            TRACE_B,
+            &[
+                start_record(&t(0), TRACE_B, None),
+                session_record(&t(1), TRACE_B, "b-session"),
+                start_record(&t(2), "aaaaaaaa-7777-4777-8777-777777777777", Some(TRACE_B)),
+                session_record(&t(3), "aaaaaaaa-7777-4777-8777-777777777777", "unrelated"),
+                start_record(&t(4), "dddd0001-7777-4777-8777-777777777777", Some(TRACE_B)),
+                session_record(&t(5), "dddd0001-7777-4777-8777-777777777777", "dd-one"),
+                start_record(&t(6), "dddd0002-7777-4777-8777-777777777777", Some(TRACE_B)),
+                session_record(&t(7), "dddd0002-7777-4777-8777-777777777777", "dd-two"),
+                start_record(&t(8), "eeee0001-7777-4777-8777-777777777777", Some(TRACE_B)),
+                session_record(&t(9), "eeee0001-7777-4777-8777-777777777777", "eeee-a"),
+            ],
+        );
+        append_index(&audit_dir, TRACE_B, TRACE_B, false);
+        let sessions = session::sessions_dir_in(&env);
+        std::fs::create_dir_all(&sessions).unwrap();
+        for id in [
+            "c1c1c1c1-sess",
+            "fade0000-sess",
+            "5e55ee00-only",
+            "d0d0d0d0-rec",
+            "eeee0002-rec",
+            "abab0001",
+            "abab0002",
+        ] {
+            std::fs::write(sessions.join(format!("{id}.json")), "{}").unwrap();
+        }
+        (dir, env)
+    }
+
+    /// Resolves `arg` and returns the session with the resolver's notes.
+    fn resolve_noted(env: &BTreeMap<String, String>, arg: &str) -> (String, String) {
+        let mut err = Vec::new();
+        let session = resolve_resume_arg(env, arg, &mut err).unwrap().session;
+        (session, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn resume_arg_invocation_and_session_prefixes_resolve_to_one_session() {
+        let (_dir, env) = prefix_env("resume-arg-prefixes");
+
+        let (session, note) = resolve_noted(&env, &CHILD_INV[..8]);
+        assert_eq!(session, "c1c1c1c1-sess");
+        assert!(
+            note.contains(&format!(
+                "note: invocation {CHILD_INV} in trace {TRACE_A} resolves to session c1c1c1c1-sess"
+            )),
+            "{note}"
+        );
+        assert_eq!(
+            resolve_arg(&env, &JOINED_INV[..8]).unwrap(),
+            "joined-session"
+        );
+        assert_eq!(resolve_arg(&env, "f0f0f0f0").unwrap(), "fade0000-sess");
+
+        let (session, note) = resolve_noted(&env, "fade0000");
+        assert_eq!(session, "fade0000-sess");
+        assert!(
+            note.contains("note: session prefix fade0000 resolves to session fade0000-sess"),
+            "{note}"
+        );
+        assert_eq!(resolve_arg(&env, "5e55ee00").unwrap(), "5e55ee00-only");
+        assert_eq!(resolve_arg(&env, "d0d0d0d0").unwrap(), "d0d0d0d0-rec");
+
+        // A trace wins over an unrelated invocation with the same prefix.
+        assert_eq!(resolve_arg(&env, "aaaaaaaa").unwrap(), "origin-session");
+
+        for (arg, expected) in [
+            (
+                "dddd000",
+                vec![
+                    "ambiguous selector dddd000; matching invocations: ".to_string(),
+                    format!("{TRACE_B}/dddd0001-7777-4777-8777-777777777777"),
+                    format!("{TRACE_B}/dddd0002-7777-4777-8777-777777777777"),
+                ],
+            ),
+            (
+                "eeee000",
+                vec![
+                    format!("matching invocations: {TRACE_B}/eeee0001-"),
+                    "; matching sessions: eeee0002-rec;".to_string(),
+                ],
+            ),
+            (
+                "abab000",
+                vec!["ambiguous selector abab000; matching sessions: abab0001, abab0002; use a full id from `ccc log --verbose`".to_string()],
+            ),
+            (
+                "9a9a9a9a",
+                vec![format!(
+                    "invocation 9a9a9a9a-7777-4777-8777-777777777777 in trace {TRACE_A} recorded no session; inspect it with `ccc log {TRACE_A}`"
+                )],
+            ),
+            (
+                // A fork that reported no new session is refused, never
+                // resolved to the session it forked.
+                "f1f1f1f1",
+                vec![format!(
+                    "invocation f1f1f1f1-8888-4888-8888-888888888888 in trace {TRACE_A} recorded no session; inspect it with `ccc log {TRACE_A}`"
+                )],
+            ),
+            (
+                "0123",
+                vec![
+                    "unknown session id \"0123\"".to_string(),
+                    "no audit trace matches \"0123\"".to_string(),
+                    "no invocation or session id starts with \"0123\"".to_string(),
+                ],
+            ),
+        ] {
+            let e = format!("{:#}", resolve_arg(&env, arg).unwrap_err());
+            for text in &expected {
+                assert!(e.contains(text.as_str()), "{arg}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn resume_arg_ids_of_a_joined_listing_row_resume_different_sessions() {
+        let (_dir, env) = prefix_env("resume-arg-joined-row");
+        let options = crate::audit_view::LogOptions::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        crate::audit_view::log_with(
+            &Recorder::dir_in(&env),
+            &options,
+            Timestamp::now(),
+            200,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let row = text.lines().find(|l| l.contains("(joined ")).unwrap();
+        let trace = row.split_whitespace().next().unwrap();
+        let inv = row
+            .split("(joined ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .unwrap();
+        assert_eq!((trace, inv), (&TRACE_A[..8], &JOINED_INV[..8]), "{text}");
+        assert_eq!(resolve_arg(&env, trace).unwrap(), "origin-session");
+        assert_eq!(resolve_arg(&env, inv).unwrap(), "joined-session");
+    }
+
+    /// Resume arguments refused by the invocation lookup of the trace
+    /// `seed_prefix_failures` writes, with a text each refusal contains.
+    const PREFIX_FAILURES: [(&str, &str); 2] = [
+        (
+            "b1b1000",
+            "ambiguous selector b1b1000; matching invocations: ",
+        ),
+        ("b2b2b2b2", "recorded no session"),
+    ];
+
+    /// Writes trace `TRACE_B` with two invocations sharing the prefix
+    /// `b1b1000` under different sessions, one sessionless invocation, and
+    /// an invocation whose id starts with the ambiguous trace prefix
+    /// `aaaaaaaa`.
+    fn seed_prefix_failures(audit_dir: &Path) {
+        write_audit_trace(
+            audit_dir,
+            TRACE_B,
+            &[
+                start_record("2026-01-01T00:00:00Z", "b1b10001", None),
+                session_record("2026-01-01T00:00:01Z", "b1b10001", "one"),
+                start_record("2026-01-01T00:00:02Z", "b1b10002", Some("b1b10001")),
+                session_record("2026-01-01T00:00:03Z", "b1b10002", "two"),
+                start_record("2026-01-01T00:00:04Z", "b2b2b2b2", Some("b1b10001")),
+                start_record("2026-01-01T00:00:05Z", "aaaaaaaa-7777", Some("b1b10001")),
+                session_record("2026-01-01T00:00:06Z", "aaaaaaaa-7777", "three"),
+            ],
+        );
+    }
+
     #[test]
     fn resume_from_resolution_failure_has_no_side_effects() {
         struct Sentinel;
@@ -14582,11 +14928,16 @@ mod tests {
         }
         let (_dir, env) = resolver_env("resume-arg-boundary");
         let audit_dir = Recorder::dir_in(&env);
+        seed_prefix_failures(&audit_dir);
         let before = std::fs::read(audit_dir.join("traces.jsonl")).unwrap();
         let mut out = Vec::new();
-        for json in [false, true] {
+        let cases = [("cccccccc", "no audit trace matches")]
+            .into_iter()
+            .chain(PREFIX_FAILURES)
+            .flat_map(|(arg, expected)| [(arg, expected, false), (arg, expected, true)]);
+        for (arg, expected, json) in cases {
             let e = resume_from(
-                "cccccccc",
+                arg,
                 false,
                 None,
                 None,
@@ -14600,14 +14951,14 @@ mod tests {
                 &mut Vec::new(),
             )
             .unwrap_err();
-            assert!(format!("{e:#}").contains("no audit trace matches"), "{e:#}");
+            assert!(format!("{e:#}").contains(expected), "{arg}: {e:#}");
         }
         assert!(out.is_empty());
         assert_eq!(
             std::fs::read(audit_dir.join("traces.jsonl")).unwrap(),
             before
         );
-        assert_eq!(std::fs::read_dir(&audit_dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&audit_dir).unwrap().count(), 3);
         assert!(!session::sessions_dir_in(&env).exists());
     }
 
@@ -14627,6 +14978,7 @@ mod tests {
             rootless,
             &[start_record("2026-01-01T00:00:00Z", "child", Some("gone"))],
         );
+        seed_prefix_failures(&audit_dir);
         let snapshot = || {
             std::fs::read_dir(&audit_dir)
                 .unwrap()
@@ -14641,7 +14993,13 @@ mod tests {
             ("cccccccc", vec!["no audit trace matches"]),
             ("aaaaaaaa", vec!["ambiguous trace selector", TRACE_A, twin]),
             ("dddddddd", vec!["cannot resume trace", rootless]),
-        ];
+        ]
+        .into_iter()
+        .chain(
+            PREFIX_FAILURES
+                .iter()
+                .map(|(arg, text)| (*arg, vec![*text])),
+        );
         for (arg, expected) in cases {
             for fork in [false, true] {
                 let e = launch_in(
@@ -14663,6 +15021,303 @@ mod tests {
         }
         assert_eq!(snapshot(), before);
         assert!(!session::sessions_dir_in(&env).exists());
+    }
+
+    #[cfg(unix)]
+    const HOLDER: &str = "cccccccc-3333-4333-8333-333333333333";
+
+    /// Points `session`'s record at `trace`/`inv` as its last holder.
+    #[cfg(unix)]
+    fn set_lineage(f: &Fixture, session: &str, trace: &str, inv: &str) {
+        let mut record = session::load_from(&f.sessions_dir(), session).unwrap();
+        record.trace = Some(trace.into());
+        record.inv = Some(inv.into());
+        session::save_in(&f.sessions_dir(), session, &record).unwrap();
+    }
+
+    /// A Claude session recorded under `HOLDER`, the indexed root of trace
+    /// `TRACE_A`.
+    #[cfg(unix)]
+    fn seed_held_session(f: &Fixture, session: &str) {
+        seed_parent(f, session, Harness::Claude);
+        let audit_dir = Recorder::dir_in(&f.env);
+        write_audit_trace(
+            &audit_dir,
+            TRACE_A,
+            &[
+                start_record("2026-01-01T00:00:00Z", HOLDER, None),
+                session_record("2026-01-01T00:00:01Z", HOLDER, session),
+            ],
+        );
+        append_index_line(&audit_dir, TRACE_A, HOLDER);
+        set_lineage(f, session, TRACE_A, HOLDER);
+    }
+
+    #[cfg(unix)]
+    fn resume_in(f: &Fixture, env: &BTreeMap<String, String>, arg: &str, fork: bool) -> i32 {
+        let mut output = Vec::new();
+        let code = resume_from(
+            arg,
+            fork,
+            None,
+            None,
+            Some("again"),
+            None,
+            false,
+            env,
+            || Ok(f.cfg.clone()),
+            &mut "unused".as_bytes(),
+            &mut output,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output));
+        code
+    }
+
+    /// The start record of the invocation the latest index line names.
+    #[cfg(unix)]
+    fn latest_root_start(f: &Fixture) -> audit::StartRecord {
+        start_of(&latest_root_records(&f.env)).clone()
+    }
+
+    #[cfg(unix)]
+    fn prior_of(start: &audit::StartRecord) -> (Option<&str>, Option<&str>) {
+        (
+            start.payload.prior_trace.as_deref(),
+            start.payload.prior_inv.as_deref(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_resume_joins_its_sessions_trace_as_a_new_root_every_time() {
+        let mut f = Fixture::new("resume-joins-trace");
+        f.token("team03");
+        f.cfg.claude.profiles = vec!["team03".into()];
+        let id = "9f22dd1b-aaaa";
+        seed_held_session(&f, id);
+        f.claude_script(OK_RESULT);
+
+        resume_in(&f, &f.env, id, false);
+        let index = audit::read_index(&Recorder::dir_in(&f.env)).unwrap();
+        assert_eq!(index.len(), 2);
+        let joined = index.last().unwrap();
+        assert!(joined.joined);
+        assert_eq!(joined.trace, TRACE_A);
+        assert_eq!(joined.cmd, AuditCommand::Resume);
+        let first = latest_root_start(&f);
+        assert_eq!(first.inv, joined.inv);
+        assert_eq!(first.parent, None);
+        assert_eq!(prior_of(&first), (Some(TRACE_A), Some(HOLDER)));
+        let saved = session::load_from(&f.sessions_dir(), id).unwrap();
+        assert_eq!(saved.trace.as_deref(), Some(TRACE_A));
+        assert_eq!(saved.inv.as_deref(), Some(first.inv.as_str()));
+        assert!(child_env(&f, "CCC_TRACE_ID").is_some_and(|t| t == TRACE_A));
+
+        resume_in(&f, &f.env, id, false);
+        let index = audit::read_index(&Recorder::dir_in(&f.env)).unwrap();
+        assert_eq!(index.len(), 3);
+        assert!(index.iter().all(|line| line.trace == TRACE_A));
+        let second = latest_root_start(&f);
+        assert_ne!(second.inv, first.inv);
+        assert_eq!(prior_of(&second), (Some(TRACE_A), Some(first.inv.as_str())));
+        let roots = audit::read_trace(&Recorder::dir_in(&f.env), TRACE_A)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                audit::Record::Start(s) if s.parent.is_none() => Some(s.inv),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(roots, vec![HOLDER.to_string(), first.inv, second.inv]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_launch_resume_joins_its_sessions_trace() {
+        let _lock = test_io_lock();
+        let mut f = Fixture::new("launch-resume-joins-trace");
+        f.token("team03");
+        f.cfg.claude.profiles = vec!["team03".into()];
+        let id = "9f22dd1b-aaaa";
+        seed_held_session(&f, id);
+        let script = format!(
+            "{}\n{}\nexit 0",
+            record_call_line(&f),
+            turn_line(&f, "claude", id)
+        );
+        f.launch_script(&script, false);
+
+        let code = launch_in(
+            LaunchTarget::Resume { id, fork: false },
+            None,
+            false,
+            None,
+            vec![],
+            &f.env,
+            || Ok(f.cfg.clone()),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let index = audit::read_index(&Recorder::dir_in(&f.env)).unwrap();
+        let joined = index.last().unwrap();
+        assert!(joined.joined);
+        assert_eq!(joined.trace, TRACE_A);
+        assert_eq!(joined.cmd, AuditCommand::Launch);
+        let start = latest_root_start(&f);
+        assert_eq!(start.payload.cmd, AuditCommand::Launch);
+        assert_eq!(start.parent, None);
+        assert_eq!(prior_of(&start), (Some(TRACE_A), Some(HOLDER)));
+        let saved = session::load_from(&f.sessions_dir(), id).unwrap();
+        assert_eq!(saved.trace.as_deref(), Some(TRACE_A));
+        assert_eq!(saved.inv.as_deref(), Some(start.inv.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_resume_argument_form_joins_the_sessions_trace_alike() {
+        let mut f = Fixture::new("resume-forms-join");
+        f.token("team03");
+        f.cfg.claude.profiles = vec!["team03".into()];
+        let id = "9f22dd1b-aaaa";
+        seed_held_session(&f, id);
+        f.claude_script(OK_RESULT);
+        let mut holder = HOLDER.to_string();
+        // Exact id, trace prefix, the holder's invocation prefix, session
+        // prefix, then the trace prefix again once the trace has joined roots.
+        for arg in [id, &TRACE_A[..8], &HOLDER[..8], "9f22dd1b", &TRACE_A[..8]] {
+            resume_in(&f, &f.env, arg, false);
+            let joined = audit::read_index(&Recorder::dir_in(&f.env))
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(joined.joined, "{arg}");
+            assert_eq!(joined.trace, TRACE_A, "{arg}");
+            let start = latest_root_start(&f);
+            assert_eq!(start.payload.session.as_deref(), Some(id), "{arg}");
+            assert_eq!(
+                prior_of(&start),
+                (Some(TRACE_A), Some(holder.as_str())),
+                "{arg}"
+            );
+            holder = start.inv;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_starts_a_new_trace_without_a_joinable_holder_or_from_a_shell_fork() {
+        let id = "9f22dd1b-aaaa";
+        let setup = |label: &str| {
+            let mut f = Fixture::new(label);
+            f.token("team03");
+            f.cfg.claude.profiles = vec!["team03".into()];
+            f.claude_script(OK_RESULT);
+            f
+        };
+        let assert_new_trace = |f: &Fixture, prior: (Option<&str>, Option<&str>)| {
+            let index = audit::read_index(&Recorder::dir_in(&f.env)).unwrap();
+            let line = index.last().unwrap();
+            assert!(!line.joined);
+            assert_ne!(line.trace, TRACE_A);
+            assert_eq!(line.trace, line.inv);
+            let start = latest_root_start(f);
+            assert_eq!(start.inv, line.inv);
+            assert_eq!(prior_of(&start), prior);
+        };
+
+        // A record without lineage.
+        let f = setup("resume-no-lineage");
+        seed_parent(&f, id, Harness::Claude);
+        resume_in(&f, &f.env, id, false);
+        assert_new_trace(&f, (None, None));
+
+        // A record whose trace file is gone still names its holder.
+        let f = setup("resume-trace-gone");
+        seed_parent(&f, id, Harness::Claude);
+        set_lineage(&f, id, TRACE_A, HOLDER);
+        resume_in(&f, &f.env, id, false);
+        assert_new_trace(&f, (Some(TRACE_A), Some(HOLDER)));
+        assert!(!Recorder::dir_in(&f.env)
+            .join(format!("{TRACE_A}.jsonl"))
+            .exists());
+
+        // Malformed lineage: no join and no prior holder, whatever admission
+        // then decides.
+        let f = setup("resume-malformed-lineage");
+        seed_held_session(&f, id);
+        set_lineage(&f, id, TRACE_A, "not-a-uuid");
+        let _ = resume_from(
+            id,
+            false,
+            None,
+            None,
+            Some("again"),
+            None,
+            false,
+            &f.env,
+            || Ok(f.cfg.clone()),
+            &mut "unused".as_bytes(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_new_trace(&f, (None, None));
+
+        // A fork from a shell names the fork point but starts its own trace.
+        let mut f = setup("fork-new-trace");
+        seed_held_session(&f, id);
+        f.claude_script(FORK_RESULT);
+        resume_in(&f, &f.env, id, true);
+        assert_new_trace(&f, (Some(TRACE_A), Some(HOLDER)));
+        let fork_line = audit::read_index(&Recorder::dir_in(&f.env))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let fork = session::load_from(&f.sessions_dir(), "fork-1111").unwrap();
+        assert_eq!(fork.trace.as_deref(), Some(fork_line.trace.as_str()));
+        assert_eq!(fork.inv.as_deref(), Some(fork_line.inv.as_str()));
+
+        // A later shell resume of the fork's session joins the fork's trace.
+        assert_eq!(resume_in(&f, &f.env, "fork-1111", false), 0);
+        let joined = audit::read_index(&Recorder::dir_in(&f.env))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(joined.joined);
+        assert_eq!(joined.trace, fork_line.trace);
+        let start = latest_root_start(&f);
+        assert_eq!(
+            prior_of(&start),
+            (Some(fork_line.trace.as_str()), Some(fork_line.inv.as_str()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_inside_another_workflow_stays_in_the_callers_trace() {
+        let mut f = Fixture::new("resume-in-workflow");
+        f.token("team03");
+        f.cfg.claude.profiles = vec!["team03".into()];
+        let id = "9f22dd1b-aaaa";
+        seed_held_session(&f, id);
+        f.claude_script(OK_RESULT);
+        let caller = TRACE_B;
+        let parent = "dddddddd-4444-4444-8444-444444444444";
+        let mut env = f.env.clone();
+        env.insert("CCC_TRACE_ID".into(), caller.into());
+        env.insert("CCC_PARENT_INVOCATION_ID".into(), parent.into());
+
+        resume_in(&f, &env, id, false);
+        let index = audit::read_index(&Recorder::dir_in(&f.env)).unwrap();
+        assert_eq!(index.len(), 1);
+        let records = audit::read_trace(&Recorder::dir_in(&f.env), caller).unwrap();
+        let start = start_of(&records);
+        assert_eq!(start.parent.as_deref(), Some(parent));
+        assert_eq!(prior_of(start), (Some(TRACE_A), Some(HOLDER)));
+        let saved = session::load_from(&f.sessions_dir(), id).unwrap();
+        assert_eq!(saved.trace.as_deref(), Some(caller));
     }
 
     /// Records `trace` in `f`'s audit directory: its indexed root `root_inv`

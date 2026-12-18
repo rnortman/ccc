@@ -155,8 +155,8 @@ stdout is only ever the subagent's message. `--json` replaces both with one
 object: `{session, harness, model, effort, profile, agent, cwd, result, native}`.
 
 Feed a follow-up question to the same context with `ccc resume <session-id>`
-(or a trace prefix from `ccc log`, see [Resuming what `ccc log`
-lists](#resuming-what-ccc-log-lists)); the session keeps its harness, model, effort, prompt-cache TTL, working directory and sandbox
+(or a trace, invocation or session id prefix from `ccc log`, see [Resuming
+what `ccc log` lists](#resuming-what-ccc-log-lists)); the session keeps its harness, model, effort, prompt-cache TTL, working directory and sandbox
 (`--cache-ttl` replaces the TTL for that turn; on a subscription account
 `[claude] force_1h_cache_on_subscription` sets a `5m` aside, see
 [Prompt-cache TTL](#account-selection)).
@@ -1515,7 +1515,8 @@ under this launch's agent and settings.
 
 `ccc launch --resume <session-id>` reopens a recorded session — from `run`,
 `resume` or `launch` — at the terminal; a trace prefix from `ccc log` reopens
-that trace's root session. The harness, agent, model, effort,
+that trace's root session, and an invocation or session id prefix the session
+it names. The harness, agent, model, effort,
 sandbox and working directory come from the record, so `--cwd` and
 `--harness` are refused; the Claude account is selected as it is for
 `ccc resume`, `--profile` included, and the record is rewritten to the account
@@ -1795,15 +1796,36 @@ selects a trace and renders its invocation tree. `--flat` renders strict
 timestamp order, including interleaved sibling events, and `--verbose` prints
 full ids and retained multiline details. `--json` is available only with a
 selector and emits one object containing `trace`, optional `index`, and joined
-`invocations`; the `t` tags and all known record fields are preserved, but JSON
-byte-for-byte identity with the JSONL input is not promised. `--flat` and
-`--json` require a selector; `--json` cannot be combined with `--verbose`.
+`invocations`, plus `joins` when the trace has joined roots (below); the `t`
+tags and all known record fields are preserved, but JSON byte-for-byte identity
+with the JSONL input is not promised. `--flat` and `--json` require a
+selector; `--json` cannot be combined with `--verbose`.
+
+A trace is one conversation's workflow, across resumes. A top-level command
+that starts a conversation mints a trace. `ccc resume` or `ccc launch --resume`
+run from a plain shell continues in the trace its session came from — the one
+the session's record names as its last holder — as a new root of that trace
+with its own invocation id and its own index line marked `joined`. Its
+subagents land in that trace too, so `ccc log <trace>` shows the work done
+before and after every resume. A fork from a shell, a session record that
+names no trace, or a trace whose file is gone starts a new trace instead. A
+resume run inside another workflow stays in the caller's trace.
+
+The plain listing prints one row per joined line beside the trace's own row,
+at the resume's time and with the resume's own cwd, config and environment;
+its ROOT reads `<cmd> <agent> (joined <inv>)`, `<inv>` being the joined root's
+invocation id. `--latest` counts a trace's joined resumes, so a workflow
+resumed from a shell is the latest from the moment the resume starts. The tree
+header is followed by one `joined <inv> <cmd> <agent> started …` line per
+joined root. Traces split into pieces by shell resumes before this version are
+not reassembled: each piece renders on its own, and the next shell resume of
+such a session joins the newest piece.
 
 ### Resuming what `ccc log` lists
 
-The TRACE column of the plain listing is also a resume argument. Both resume
-commands accept a unique trace-id prefix and continue that trace's root
-session:
+The ids `ccc log` prints are resume arguments. The TRACE column of the plain
+listing is a unique trace-id prefix, and both resume commands continue that
+trace's root session:
 
 ```
 ccc log 12345678
@@ -1817,16 +1839,41 @@ the trace, or, for an unindexed trace, its single invocation without a parent;
 its session is the one `ccc log` shows for it. A trace whose root is missing,
 ambiguous or never recorded a session is refused rather than continued through
 a child or another root. An ambiguous prefix is refused with the full candidate
-ids; copy a full id from `ccc log --verbose`. To continue a particular
-subagent, find its row in `ccc log <trace-prefix>` and pass its full
-`session=`/`thread=` value (or its `ccc run` trailer session id); exact session
-ids get no prefix matching.
+ids; copy a full id from `ccc log --verbose`. The root is the trace's origin
+root, the one its first index line names, even when roots joined later hold
+other sessions; a `(joined <inv>)` row is continued by its `<inv>`.
 
-An argument that names an existing session record is always that session, even
-if it also matches a trace; trace lookup happens only when no record exists
-under that name. An older trace resumes the same native session even if it has
+To continue a particular subagent, pass the invocation id its tree line leads
+with, or the start of its `session=`/`thread=` value without the `…`:
+
+```
+$ ccc log 12345678
+├─ 12345678 launch orchestrator …
+│  └─ 816ab4cc run designer … session=c66663f2-4e71-…
+$ ccc resume 816ab4cc "Revise section 3"
+note: invocation 816ab4cc-… in trace 12345678-… resolves to session c66663f2-4e71-…
+$ ccc resume c66663f2 "Revise section 3"
+note: session prefix c66663f2 resolves to session c66663f2-4e71-…
+```
+
+An invocation prefix continues the session that invocation last held; a
+session prefix matches the names of the session records, including sessions
+no audit record mentions. Both are looked up together, and matches naming the
+same session count once. Matches naming several sessions are refused:
+`ambiguous selector <arg>; matching invocations: <trace>/<inv>, …; matching
+sessions: <id>, …; use a full id from `ccc log --verbose``. An invocation that
+never recorded a session is refused with the trace to inspect when nothing
+else matches. This lookup reads every trace file containing the argument, so
+it is slower than a trace prefix.
+
+Arguments are tried in this order, first hit wins: an existing session record
+of that exact name, which is always that session; a trace-id prefix, where an
+ambiguous one is refused rather than looked up further; then invocation and
+session id prefixes. A trace prefix that happens to also start an unrelated
+invocation or session id resolves to the trace. An older trace resumes the same native session even if it has
 continued since: the continuation, or fork, starts from that session's current
-transcript, not a snapshot at the listed trace. The session's record must still
+transcript, not a snapshot at the listed trace. Every form joins the session's
+trace from a shell like an exact id. The session's record must still
 exist and pass the usual checks — an unknown session, one in use, or one whose
 recorded owner is still running is refused as for an exact id.
 
@@ -1843,8 +1890,9 @@ interactive launch, returns the harness exit status, injects Codex `notify`,
 Claude `Stop` or Goose plugin callbacks, and records the session so `ccc resume`/`ccc launch
 --resume` can find it. A row that continues a recorded session is suffixed
 `(resumes <inv>)` — `(forks <inv>)` for a fork — naming the invocation that
-created it, or `(session created outside this trace)` when none in the trace
-did. A user Codex notify is replaced; a later
+last held the session before it, `(resumes <inv> in trace <trace>)` when that
+holder ran in another trace, and `(resumes a session from outside this
+trace)` when neither the record nor the trace names one. A user Codex notify is replaced; a later
 passthrough Claude `--settings` replaces the injected hook and the
 definition's `allowed_mcp_servers`. The hidden
 `ccc hook` command is internal. No transcript file is parsed.

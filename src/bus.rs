@@ -1492,6 +1492,8 @@ mod tests {
     fn start(prompt: Option<&str>) -> StartPayload {
         StartPayload {
             cache_ttl_arg: None,
+            prior_trace: None,
+            prior_inv: None,
             pid: 4242,
             cmd: crate::audit::Command::Resume,
             agent: None,

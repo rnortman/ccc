@@ -10,7 +10,7 @@ use jiff::{tz::TimeZone, Timestamp};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::audit::{self, Command, IndexLine, Record};
+use crate::audit::{self, IndexLine, Record};
 use crate::config::Harness;
 
 #[derive(Debug, Clone, Default)]
@@ -28,6 +28,11 @@ pub(crate) struct Entry {
     pub(crate) index: Option<IndexLine>,
     pub(crate) exists: bool,
     pub(crate) start: Option<audit::StartRecord>,
+    /// The trace's joined index lines, oldest first.
+    pub(crate) joins: Vec<IndexLine>,
+    /// The index-file line numbers of `index` and of each of `joins`, in
+    /// that order; they break ties between rows of equal time.
+    pub(crate) positions: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,6 +40,9 @@ pub struct TraceJson {
     pub trace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<IndexLine>,
+    /// The trace's joined index lines, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<IndexLine>,
     pub invocations: Vec<InvocationJson>,
 }
 
@@ -85,7 +93,7 @@ fn record_ts(r: &Record) -> Timestamp {
     }
 }
 
-fn record_inv(r: &Record) -> &str {
+pub(crate) fn record_inv(r: &Record) -> &str {
     match r {
         Record::Start(x) => &x.inv,
         Record::Spawn(x) => &x.inv,
@@ -216,6 +224,7 @@ pub fn join_invocations(records: &[Record]) -> (Vec<InvocationJson>, Vec<String>
 pub fn render_json(
     trace: &str,
     index: Option<&IndexLine>,
+    joins: &[IndexLine],
     records: &[Record],
 ) -> Result<(String, Vec<String>)> {
     let (invocations, diagnostics) = join_invocations(records);
@@ -223,6 +232,7 @@ pub fn render_json(
         serde_json::to_string_pretty(&TraceJson {
             trace: trace.to_string(),
             index: index.cloned(),
+            joins: joins.to_vec(),
             invocations,
         })?,
         diagnostics,
@@ -258,15 +268,16 @@ pub(crate) fn load_catalog(dir: &Path, err: &mut dyn Write) -> Result<Vec<Entry>
             }
         }
     }
-    let mut indexed = indexes
+    let (mut joined, origins): (Vec<_>, Vec<_>) =
+        indexes.into_iter().enumerate().partition(|(_, x)| x.joined);
+    let mut indexed = origins
         .into_iter()
-        .enumerate()
         .map(|(n, x)| (x.trace.clone(), x, n))
         .collect::<Vec<_>>();
     indexed.sort_by(|a, b| a.1.ts.cmp(&b.1.ts).then(a.2.cmp(&b.2)));
     let mut used = HashSet::new();
     let mut result = Vec::new();
-    for (id, index, _) in indexed {
+    for (id, index, n) in indexed {
         used.insert(id.clone());
         let exists = files.contains(&id);
         result.push(Entry {
@@ -274,17 +285,43 @@ pub(crate) fn load_catalog(dir: &Path, err: &mut dyn Write) -> Result<Vec<Entry>
             index: Some(index),
             exists,
             start: None,
+            joins: Vec::new(),
+            positions: vec![n],
         });
     }
-    for id in files.into_iter().filter(|id| !used.contains(id)) {
+    let unindexed = files
+        .into_iter()
+        .filter(|id| !used.contains(id))
+        .collect::<Vec<_>>();
+    for id in unindexed {
         let path = dir.join(format!("{id}.jsonl"));
         let start = first_start(&path, err)?;
+        used.insert(id.clone());
         result.push(Entry {
             id,
             index: None,
             exists: true,
             start,
+            joins: Vec::new(),
+            positions: Vec::new(),
         });
+    }
+    joined.sort_by(|a, b| a.1.ts.cmp(&b.1.ts).then(a.0.cmp(&b.0)));
+    for (n, line) in joined {
+        if used.insert(line.trace.clone()) {
+            result.push(Entry {
+                id: line.trace.clone(),
+                index: None,
+                exists: false,
+                start: None,
+                joins: Vec::new(),
+                positions: Vec::new(),
+            });
+        }
+        if let Some(entry) = result.iter_mut().find(|e| e.id == line.trace) {
+            entry.joins.push(line);
+            entry.positions.push(n);
+        }
     }
     Ok(result)
 }
@@ -422,58 +459,61 @@ fn env_text(i: &IndexLine) -> String {
     }
 }
 
-fn render_index(entries: &[Entry], verbose: bool, home: Option<&Path>) -> String {
-    let mut out = String::from("TRACE STARTED ROOT CWD CONFIG AGENTS ENV\n");
-    for e in entries {
-        let (started, root, cwd, config, agents, env) = if let Some(i) = &e.index {
-            (
-                time(i.ts, "%m-%d %H:%M:%S"),
-                format!(
-                    "{} {}",
-                    match i.cmd {
-                        Command::Run => "run",
-                        Command::Resume => "resume",
-                        Command::Launch => "launch",
-                    },
-                    sanitize(i.agent.as_deref().unwrap_or("-"))
-                ),
-                home_contract(&i.cwd, home),
-                path_text(&i.config, i.config_exists, home),
-                agents_config_text(i, home).unwrap_or_else(|| "-".into()),
-                env_text(i),
-            )
-        } else if let Some(s) = &e.start {
-            (
-                time(s.ts, "%m-%d %H:%M:%S"),
-                format!(
-                    "{} {} (unindexed)",
-                    match s.payload.cmd {
-                        Command::Run => "run",
-                        Command::Resume => "resume",
-                        Command::Launch => "launch",
-                    },
-                    sanitize(s.payload.agent.as_deref().unwrap_or("-"))
-                ),
-                home_contract(s.payload.cwd_arg.as_deref().unwrap_or("-"), home),
-                "-".into(),
-                "-".into(),
-                "-".into(),
-            )
+/// One listing row for an index line; `joined` rows also name the joined
+/// root's invocation.
+fn index_row(trace: &str, i: &IndexLine, verbose: bool, home: Option<&Path>) -> String {
+    format!(
+        "{} {} {} {}{} {} {} {} {}\n",
+        short(trace, verbose),
+        time(i.ts, "%m-%d %H:%M:%S"),
+        i.cmd.as_str(),
+        sanitize(i.agent.as_deref().unwrap_or("-")),
+        if i.joined {
+            format!(" (joined {})", short(&i.inv, verbose))
         } else {
-            (
-                "-".into(),
-                "-".into(),
-                "-".into(),
-                "-".into(),
-                "-".into(),
-                "-".into(),
-            )
-        };
-        out.push_str(&format!(
-            "{} {started} {root} {cwd} {config} {agents} {env}\n",
-            short(&e.id, verbose)
-        ));
+            String::new()
+        },
+        home_contract(&i.cwd, home),
+        path_text(&i.config, i.config_exists, home),
+        agents_config_text(i, home).unwrap_or_else(|| "-".into()),
+        env_text(i),
+    )
+}
+
+/// Lists one row per origin index line, per joined index line and per
+/// unindexed trace. Indexed rows are ordered by time and then index-file
+/// position, origin and joined rows interleaved, and unindexed rows follow.
+fn render_index(entries: &[Entry], verbose: bool, home: Option<&Path>) -> String {
+    let mut indexed = Vec::new();
+    let mut unindexed = String::new();
+    for e in entries {
+        let mut positions = e.positions.iter().copied();
+        if let Some(i) = &e.index {
+            let pos = positions.next().unwrap_or(usize::MAX);
+            indexed.push((i.ts, pos, index_row(&e.id, i, verbose, home)));
+        } else if let Some(s) = &e.start {
+            unindexed.push_str(&format!(
+                "{} {} {} {} (unindexed) {} - - -\n",
+                short(&e.id, verbose),
+                time(s.ts, "%m-%d %H:%M:%S"),
+                s.payload.cmd.as_str(),
+                sanitize(s.payload.agent.as_deref().unwrap_or("-")),
+                home_contract(s.payload.cwd_arg.as_deref().unwrap_or("-"), home),
+            ));
+        } else if e.joins.is_empty() {
+            unindexed.push_str(&format!("{} - - - - - -\n", short(&e.id, verbose)));
+        }
+        for j in &e.joins {
+            let pos = positions.next().unwrap_or(usize::MAX);
+            indexed.push((j.ts, pos, index_row(&e.id, j, verbose, home)));
+        }
     }
+    indexed.sort_by_key(|(ts, pos, _)| (*ts, *pos));
+    let mut out = String::from("TRACE STARTED ROOT CWD CONFIG AGENTS ENV\n");
+    for (_, _, row) in indexed {
+        out.push_str(&row);
+    }
+    out.push_str(&unindexed);
     out
 }
 
@@ -650,8 +690,60 @@ fn append_verbose(out: &mut String, label: &str, text: Option<&str>, indent: &st
     }
 }
 
+/// The earliest time an invocation is known by: its start, else its first turn.
+fn known_since(i: &InvocationJson) -> Option<Timestamp> {
+    start_of(i)
+        .map(|s| s.ts)
+        .or_else(|| i.turns.iter().map(record_ts).min())
+}
+
+/// Names the invocation a resume or fork continued. A recorded predecessor
+/// (`prior_trace`/`prior_inv`) is named as recorded, with its trace when that
+/// is another trace. Otherwise it is the latest other invocation of this trace
+/// that held the session and is known from before this one.
+fn predecessor_annotation(
+    start: &audit::StartRecord,
+    i: &InvocationJson,
+    trace: &str,
+    all: &[InvocationJson],
+    verbose: bool,
+) -> String {
+    let label = if start.payload.fork {
+        "forks"
+    } else {
+        "resumes"
+    };
+    if let (Some(prior_trace), Some(prior_inv)) = (
+        start.payload.prior_trace.as_deref(),
+        start.payload.prior_inv.as_deref(),
+    ) {
+        return if prior_trace == trace {
+            format!(" ({label} {})", short(prior_inv, verbose))
+        } else {
+            format!(
+                " ({label} {} in trace {})",
+                short(prior_inv, verbose),
+                short(prior_trace, verbose)
+            )
+        };
+    }
+    let session = start.payload.session.as_deref();
+    let inferred = all
+        .iter()
+        .filter(|other| other.inv != i.inv && effective_session(other) == session)
+        .filter_map(|other| known_since(other).map(|ts| (ts, other)))
+        .filter(|(ts, _)| *ts < start.ts)
+        .max_by_key(|(ts, _)| *ts);
+    match inferred {
+        Some((_, other)) => format!(" ({label} {})", short(&other.inv, verbose)),
+        None => format!(" ({label} a session from outside this trace)"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn invocation_line(
     i: &InvocationJson,
+    trace: &str,
     all: &[InvocationJson],
     now: Timestamp,
     verbose: bool,
@@ -663,11 +755,7 @@ fn invocation_line(
     let spawn = spawn_of(i);
     let end = end_of(i);
     let cmd = start
-        .map(|s| match s.payload.cmd {
-            Command::Run => "run",
-            Command::Resume => "resume",
-            Command::Launch => "launch",
-        })
+        .map(|s| s.payload.cmd.as_str())
         .unwrap_or("incomplete");
     let agent = start
         .and_then(|s| s.payload.agent.as_deref())
@@ -732,25 +820,8 @@ fn invocation_line(
         label,
         sanitize(session)
     );
-    if let Some(parent) = start.and_then(|s| s.payload.session.as_deref()) {
-        let same = all
-            .iter()
-            .filter(|other| other.inv != i.inv && effective_session(other) == Some(parent))
-            .min_by_key(|other| {
-                start_of(other)
-                    .map(|s| s.ts)
-                    .or_else(|| other.turns.iter().map(record_ts).min())
-                    .unwrap_or(Timestamp::MAX)
-            });
-        let label = if start.is_some_and(|s| s.payload.fork) {
-            "forks"
-        } else {
-            "resumes"
-        };
-        match same {
-            Some(other) => line.push_str(&format!(" ({label} {})", short(&other.inv, verbose))),
-            None => line.push_str(" (session created outside this trace)"),
-        }
+    if let Some(s) = start.filter(|s| s.payload.session.is_some()) {
+        line.push_str(&predecessor_annotation(s, i, trace, all, verbose));
     }
     if !verbose {
         if cmd != "launch" {
@@ -816,9 +887,11 @@ fn invocation_line(
     line
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_tree(
     trace: &str,
     index: Option<&IndexLine>,
+    joins: &[IndexLine],
     records: &[Record],
     now: Timestamp,
     verbose: bool,
@@ -828,6 +901,7 @@ pub fn render_tree(
     render_tree_with_probe(
         trace,
         index,
+        joins,
         records,
         now,
         verbose,
@@ -837,10 +911,27 @@ pub fn render_tree(
     )
 }
 
+/// The part of a tree header line an index line supplies:
+/// `<cmd> <agent> started <time> config <path>[ agents <path>] env <env>`.
+fn header_tail(i: &IndexLine, home: Option<&Path>) -> String {
+    format!(
+        "{} {} started {} config {}{} env {}",
+        i.cmd.as_str(),
+        sanitize(i.agent.as_deref().unwrap_or("-")),
+        time(i.ts, "%Y-%m-%d %H:%M:%S"),
+        path_text(&i.config, i.config_exists, home),
+        agents_config_text(i, home)
+            .map(|agents| format!(" agents {agents}"))
+            .unwrap_or_default(),
+        env_text(i)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tree_with_probe(
     trace: &str,
     index: Option<&IndexLine>,
+    joins: &[IndexLine],
     records: &[Record],
     now: Timestamp,
     verbose: bool,
@@ -852,23 +943,19 @@ pub(crate) fn render_tree_with_probe(
     let mut out = String::new();
     if let Some(i) = index {
         out.push_str(&format!(
-            "trace {} root {} {} started {} config {}{} env {}\n",
+            "trace {} root {}\n",
             sanitize(trace),
-            match i.cmd {
-                Command::Run => "run",
-                Command::Resume => "resume",
-                Command::Launch => "launch",
-            },
-            sanitize(i.agent.as_deref().unwrap_or("-")),
-            time(i.ts, "%Y-%m-%d %H:%M:%S"),
-            path_text(&i.config, i.config_exists, home),
-            agents_config_text(i, home)
-                .map(|agents| format!(" agents {agents}"))
-                .unwrap_or_default(),
-            env_text(i)
+            header_tail(i, home)
         ));
     } else {
         out.push_str(&format!("trace {} (unindexed)\n", sanitize(trace)));
+    }
+    for j in joins {
+        out.push_str(&format!(
+            "joined {} {}\n",
+            short(&j.inv, verbose),
+            header_tail(j, home)
+        ));
     }
     let mut children: HashMap<Option<String>, Vec<usize>> = HashMap::new();
     for (n, i) in invocations.iter().enumerate() {
@@ -878,6 +965,7 @@ pub(crate) fn render_tree_with_probe(
     #[allow(clippy::too_many_arguments)]
     fn walk(
         out: &mut String,
+        trace: &str,
         ids: &[usize],
         children: &HashMap<Option<String>, Vec<usize>>,
         inv: &[InvocationJson],
@@ -899,6 +987,7 @@ pub(crate) fn render_tree_with_probe(
             let mut detail = String::new();
             out.push_str(&invocation_line(
                 &inv[*n],
+                trace,
                 inv,
                 now,
                 verbose,
@@ -911,7 +1000,7 @@ pub(crate) fn render_tree_with_probe(
             let next = format!("{prefix}{}", if last { "   " } else { "│  " });
             if let Some(kids) = children.get(&Some(inv[*n].inv.clone())) {
                 walk(
-                    out, kids, children, inv, seen, now, verbose, width, &next, probe,
+                    out, trace, kids, children, inv, seen, now, verbose, width, &next, probe,
                 );
             }
         }
@@ -926,6 +1015,7 @@ pub(crate) fn render_tree_with_probe(
     }
     walk(
         &mut out,
+        trace,
         &roots,
         &children,
         &invocations,
@@ -940,6 +1030,7 @@ pub(crate) fn render_tree_with_probe(
         out.push_str(&format!("?? unknown parent {}\n", short(parent, verbose)));
         walk(
             &mut out,
+            trace,
             orphan_ids,
             &children,
             &invocations,
@@ -958,6 +1049,7 @@ pub(crate) fn render_tree_with_probe(
                 "?? invalid parent chain\n└─ {}\n",
                 invocation_line(
                     i,
+                    trace,
                     &invocations,
                     now,
                     verbose,
@@ -1026,11 +1118,7 @@ pub fn render_flat(records: &[Record], verbose: bool, width: usize) -> (String, 
         let detail = match r {
             Record::Start(s) => format!(
                 "{} {}",
-                match s.payload.cmd {
-                    Command::Run => "run",
-                    Command::Resume => "resume",
-                    Command::Launch => "launch",
-                },
+                s.payload.cmd.as_str(),
                 prompt_line(s.payload.prompt.as_deref())
             ),
             Record::Spawn(s) => format!(
@@ -1158,12 +1246,12 @@ fn choose(entries: &[Entry], options: &LogOptions, err: &mut dyn Write) -> Resul
     if options.latest {
         let mut best: Option<(Timestamp, usize)> = None;
         for (n, e) in entries.iter().enumerate() {
-            if let Some(ts) = e
+            let own = e
                 .index
                 .as_ref()
                 .map(|i| i.ts)
-                .or_else(|| e.start.as_ref().map(|s| s.ts))
-            {
+                .or_else(|| e.start.as_ref().map(|s| s.ts));
+            if let Some(ts) = own.into_iter().chain(e.joins.iter().map(|j| j.ts)).max() {
                 if best.is_none_or(|(b, _)| ts > b) {
                     best = Some((ts, n));
                 }
@@ -1178,17 +1266,35 @@ fn choose(entries: &[Entry], options: &LogOptions, err: &mut dyn Write) -> Resul
     Ok(None)
 }
 
-/// Resolves a trace selector to the full harness session ID of the selected
-/// trace's root invocation. `Ok(None)` means no trace matches `selector`.
-/// Only the selected trace is read; reader and duplicate-record diagnostics,
-/// and on success a note naming the trace and session, go to `err`.
-pub(crate) fn resolve_root_session(
+/// Resolves a resume argument that names no session record to the harness
+/// session it stands for: a trace prefix names its origin root's session; when
+/// no trace matches, a prefix of an invocation id or of a session record's id
+/// names that session. `Ok(None)` means nothing matches. On success a note
+/// naming what matched goes to `err`, with reader diagnostics.
+pub(crate) fn resolve_log_id(
     dir: &Path,
+    sessions_dir: &Path,
     selector: &str,
     err: &mut dyn Write,
 ) -> Result<Option<String>> {
     let entries = load_catalog(dir, err)?;
-    match match_trace(&entries, selector) {
+    if let Some(session) = resolve_root_session(dir, &entries, selector, err)? {
+        return Ok(Some(session));
+    }
+    resolve_prefix_session(dir, sessions_dir, &entries, selector, err)
+}
+
+/// Resolves a trace selector to the full harness session ID of the selected
+/// trace's root invocation. `Ok(None)` means no trace matches `selector`.
+/// Only the selected trace is read; reader and duplicate-record diagnostics,
+/// and on success a note naming the trace and session, go to `err`.
+fn resolve_root_session(
+    dir: &Path,
+    entries: &[Entry],
+    selector: &str,
+    err: &mut dyn Write,
+) -> Result<Option<String>> {
+    match match_trace(entries, selector) {
         TraceMatch::None => Ok(None),
         TraceMatch::Ambiguous(matches) => {
             let ids = matches
@@ -1216,8 +1322,9 @@ pub(crate) fn resolve_root_session(
 }
 
 /// The root invocation's effective session for one catalog entry. An indexed
-/// entry's root is exactly its index `inv`; an unindexed entry needs exactly
-/// one invocation with a parentless start record.
+/// entry's root is exactly its origin index line's `inv`. An unindexed entry's
+/// root is the parentless invocation whose id is the trace id, else its only
+/// parentless invocation. Joined index lines never pick the root.
 fn root_session_of(dir: &Path, entry: &Entry, err: &mut dyn Write) -> Result<String> {
     if !entry.exists {
         anyhow::bail!(
@@ -1252,16 +1359,19 @@ fn root_session_of(dir: &Path, entry: &Entry, err: &mut dyn Write) -> Result<Str
                 .iter()
                 .filter(|i| start_of(i).is_some_and(|s| s.parent.is_none()))
                 .collect::<Vec<_>>();
-            match roots.as_slice() {
-                [root] => *root,
-                [] => anyhow::bail!("no root invocation with a start record"),
-                many => anyhow::bail!(
-                    "multiple root invocations: {}",
-                    many.iter()
-                        .map(|i| i.inv.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+            match roots.iter().find(|i| i.inv == entry.id) {
+                Some(root) => *root,
+                None => match roots.as_slice() {
+                    [root] => *root,
+                    [] => anyhow::bail!("no root invocation with a start record"),
+                    many => anyhow::bail!(
+                        "multiple root invocations: {}",
+                        many.iter()
+                            .map(|i| i.inv.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                },
             }
         }
     };
@@ -1270,6 +1380,198 @@ fn root_session_of(dir: &Path, entry: &Entry, err: &mut dyn Write) -> Result<Str
     crate::session::check_id(session)
         .with_context(|| format!("root invocation {} recorded a session id", root.inv))?;
     Ok(session.to_string())
+}
+
+/// Resolves `selector` as a prefix of invocation ids across every trace and of
+/// the ids of the session records in `sessions_dir`. Every candidate naming
+/// the same session counts once; one session resolves, several are refused
+/// naming every candidate. Invocations that recorded no session are refused
+/// only when nothing else matches. `Ok(None)` means nothing matches.
+pub(crate) fn resolve_prefix_session(
+    dir: &Path,
+    sessions_dir: &Path,
+    entries: &[Entry],
+    selector: &str,
+    err: &mut dyn Write,
+) -> Result<Option<String>> {
+    let mut invocations = Vec::new();
+    let mut sessionless = Vec::new();
+    // Invocation ids are lowercase UUIDs: a selector with any other character
+    // matches none, so the trace scan is skipped for it.
+    let scanned = if selector
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+    {
+        scan_traces(dir, entries, selector, err)?
+    } else {
+        Vec::new()
+    };
+    for (trace, invs) in scanned {
+        for i in &invs {
+            match effective_session(i) {
+                Some(s) => invocations.push((trace.clone(), i.inv.clone(), s.to_string())),
+                None => sessionless.push((trace.clone(), i.inv.clone())),
+            }
+        }
+    }
+    let records = session_records_with_prefix(sessions_dir, selector)?;
+    let sessions = invocations
+        .iter()
+        .map(|(_, _, s)| s.as_str())
+        .chain(records.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>();
+    match sessions.len() {
+        0 if sessionless.is_empty() => Ok(None),
+        0 => anyhow::bail!(
+            "{}",
+            sessionless
+                .iter()
+                .map(|(trace, inv)| {
+                    let (trace, inv) = (sanitize(trace), sanitize(inv));
+                    format!(
+                        "invocation {inv} in trace {trace} recorded no session; inspect it with `ccc log {trace}`"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        1 => {
+            if let Some((trace, inv, _)) = invocations.first() {
+                let session = invocation_session(dir, trace, inv, err).map_err(|e| {
+                    anyhow::anyhow!(
+                        "cannot resume invocation {} in trace {}: {}; inspect it with `ccc log {}`",
+                        sanitize(inv),
+                        sanitize(trace),
+                        sanitize(&format!("{e:#}")),
+                        sanitize(trace)
+                    )
+                })?;
+                writeln!(
+                    err,
+                    "note: invocation {} in trace {} resolves to session {session}",
+                    sanitize(inv),
+                    sanitize(trace)
+                )?;
+                Ok(Some(session))
+            } else {
+                let session = records[0].clone();
+                writeln!(
+                    err,
+                    "note: session prefix {} resolves to session {session}",
+                    sanitize(selector)
+                )?;
+                Ok(Some(session))
+            }
+        }
+        _ => {
+            let mut kinds = Vec::new();
+            if !invocations.is_empty() {
+                let list = invocations
+                    .iter()
+                    .map(|(trace, inv, _)| format!("{}/{}", sanitize(trace), sanitize(inv)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                kinds.push(format!("matching invocations: {list}"));
+            }
+            if !records.is_empty() {
+                kinds.push(format!("matching sessions: {}", records.join(", ")));
+            }
+            anyhow::bail!(
+                "ambiguous selector {}; {}; use a full id from `ccc log --verbose`",
+                sanitize(selector),
+                kinds.join("; ")
+            )
+        }
+    }
+}
+
+/// The effective session of invocation `inv`, from a strict re-read of
+/// `trace`.
+fn invocation_session(dir: &Path, trace: &str, inv: &str, err: &mut dyn Write) -> Result<String> {
+    let records = audit::read_trace_with_diag(dir, trace, err)?;
+    let (invocations, duplicates) = join_invocations(&records);
+    for d in duplicates {
+        diag(err, sanitize(&d))?;
+    }
+    let session = invocations
+        .iter()
+        .find(|i| i.inv == inv)
+        .and_then(effective_session)
+        .ok_or_else(|| anyhow::anyhow!("invocation {inv} has no recorded session"))?;
+    crate::session::check_id(session)
+        .with_context(|| format!("invocation {inv} recorded a session id"))?;
+    Ok(session.to_string())
+}
+
+/// The ids of the session records in `dir` that start with `prefix`, sorted.
+/// A missing directory holds none.
+fn session_records_with_prefix(dir: &Path, prefix: &str) -> Result<Vec<String>> {
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading session directory {}", dir.display()))
+        }
+    };
+    let mut ids = Vec::new();
+    for entry in read {
+        let entry =
+            entry.with_context(|| format!("reading session directory {}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        if id.starts_with(prefix) && crate::session::check_id(id).is_ok() {
+            ids.push(id.to_string());
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// The invocations whose id starts with `needle`, per existing trace file,
+/// parsed tolerantly from the files whose bytes contain `needle`. Files
+/// without it are not parsed, files without such an invocation are left out,
+/// and unreadable files are skipped with a diagnostic.
+pub(crate) fn scan_traces(
+    dir: &Path,
+    entries: &[Entry],
+    needle: &str,
+    err: &mut dyn Write,
+) -> Result<Vec<(String, Vec<InvocationJson>)>> {
+    let bytes_needle = needle.as_bytes();
+    let mut found = Vec::new();
+    for e in entries.iter().filter(|e| e.exists) {
+        let path = match audit::path_for(dir, &e.id) {
+            Ok(path) => path,
+            Err(x) => {
+                diag(err, format_args!("skipping {}: {x:#}", e.id))?;
+                continue;
+            }
+        };
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(x) => {
+                diag(err, format_args!("skipping {}: {x}", path.display()))?;
+                continue;
+            }
+        };
+        if !bytes_needle.is_empty() && !bytes.windows(bytes_needle.len()).any(|w| w == bytes_needle)
+        {
+            continue;
+        }
+        let records = audit::parse_trace_tolerant(&path, &bytes, err);
+        drop(bytes);
+        let matching = join_invocations(&records)
+            .0
+            .into_iter()
+            .filter(|i| i.inv.starts_with(needle))
+            .collect::<Vec<_>>();
+        if !matching.is_empty() {
+            found.push((e.id.clone(), matching));
+        }
+    }
+    Ok(found)
 }
 
 pub fn log_with(
@@ -1301,6 +1603,7 @@ pub fn log_with(
             let (header, diagnostics) = render_tree(
                 &e.id,
                 e.index.as_ref(),
+                &e.joins,
                 &[],
                 now,
                 options.verbose,
@@ -1324,7 +1627,7 @@ pub fn log_with(
     let records = audit::read_trace_with_diag(dir, &e.id, err)
         .with_context(|| format!("reading trace {}", e.id))?;
     if options.json {
-        let (text, ds) = render_json(&e.id, e.index.as_ref(), &records)?;
+        let (text, ds) = render_json(&e.id, e.index.as_ref(), &e.joins, &records)?;
         for d in ds {
             diag(err, d)?;
         }
@@ -1339,6 +1642,7 @@ pub fn log_with(
         let (text, ds) = render_tree(
             &e.id,
             e.index.as_ref(),
+            &e.joins,
             &records,
             now,
             options.verbose,
@@ -1379,6 +1683,7 @@ use std::os::fd::AsRawFd;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::Command;
     use crate::testutil::TempDir;
     use std::io;
     use std::io::BufRead;
@@ -1607,7 +1912,7 @@ mod tests {
                 r#"{"t":"start","ts":"2026-01-01T00:00:03Z","inv":"a","parent":null,"pid":1,"cmd":"run","agent":"x","session":null,"cwd_arg":null,"profile_arg":null,"harness_arg":null,"json":false,"prompt_source":null,"prompt_file":null,"prompt":"p","passthrough":[]}"#,
             ),
         ];
-        let (json, warnings) = render_json("a", None, &records).unwrap();
+        let (json, warnings) = render_json("a", None, &[], &records).unwrap();
         assert_eq!(warnings, vec!["duplicate start record for invocation a"]);
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["trace"], "a");
@@ -1619,7 +1924,7 @@ mod tests {
 
         let indexed: IndexLine =
             serde_json::from_value(index(ROOT, "2026-01-01T00:00:00Z")).unwrap();
-        let (indexed_json, _) = render_json(ROOT, Some(&indexed), &records).unwrap();
+        let (indexed_json, _) = render_json(ROOT, Some(&indexed), &[], &records).unwrap();
         let indexed_value: serde_json::Value = serde_json::from_str(&indexed_json).unwrap();
         assert_eq!(
             indexed_value["index"],
@@ -1629,7 +1934,7 @@ mod tests {
 
     #[test]
     fn empty_json_has_only_trace_and_invocations() {
-        let (json, warnings) = render_json("a", None, &[]).unwrap();
+        let (json, warnings) = render_json("a", None, &[], &[]).unwrap();
         assert!(warnings.is_empty());
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value, serde_json::json!({"trace":"a","invocations":[]}));
@@ -1661,7 +1966,7 @@ mod tests {
             record(&serde_json::to_string(&end1).unwrap()),
             record(&serde_json::to_string(&end2).unwrap()),
         ];
-        let (json, warnings) = render_json(ROOT, None, &records).unwrap();
+        let (json, warnings) = render_json(ROOT, None, &[], &records).unwrap();
         assert_eq!(warnings.len(), 2);
         assert!(warnings
             .iter()
@@ -1699,11 +2004,11 @@ mod tests {
             s.payload.session = Some("session-1".into());
         }
         let now: Timestamp = "2026-01-01T00:01:00Z".parse().unwrap();
-        let (text, _) = render_tree(ROOT, None, &all, now, false, 200, None);
+        let (text, _) = render_tree(ROOT, None, &[], &all, now, false, 200, None);
         assert!(text.contains("›first prompt line") && text.contains("‹done›"));
-        assert!(text.contains("resumes") || text.contains("session created outside"));
+        assert!(text.contains(&format!("(resumes {})", &ROOT[..8])));
         assert!(text.contains("?? unknown parent"));
-        let (verbose, _) = render_tree(ROOT, None, &all, now, true, 200, None);
+        let (verbose, _) = render_tree(ROOT, None, &[], &all, now, true, 200, None);
         assert!(verbose.contains("pid=42") && verbose.contains("selection: selected by test"));
         assert!(verbose.contains("warning: warning detail") && verbose.contains("native:"));
 
@@ -1720,7 +2025,7 @@ mod tests {
             e.payload.exit = None;
             e.payload.signal = Some(9);
         }
-        let (launch_text, _) = render_tree(ROOT, None, &launch, now, false, 200, None);
+        let (launch_text, _) = render_tree(ROOT, None, &[], &launch, now, false, 200, None);
         assert!(
             launch_text.contains("signal 9")
                 && launch_text.contains("1 turns")
@@ -1731,7 +2036,7 @@ mod tests {
             ("start", "2026-01-01T00:00:00Z", ROOT, Some(CHILD)),
             ("start", "2026-01-01T00:00:01Z", CHILD, Some(ROOT)),
         ]);
-        let (cycled, _) = render_tree(ROOT, None, &cycle, now, false, 200, None);
+        let (cycled, _) = render_tree(ROOT, None, &[], &cycle, now, false, 200, None);
         assert_eq!(cycled.matches(ROOT).count(), 1);
         assert!(cycled.contains("invalid parent chain"));
     }
@@ -2087,6 +2392,7 @@ mod tests {
         let (tree, _) = render_tree_with_probe(
             a,
             None,
+            &[],
             &rs,
             Timestamp::UNIX_EPOCH,
             false,
@@ -2155,7 +2461,16 @@ mod tests {
             turn["session"] = serde_json::json!(session);
             rs.push(record(&turn.to_string()));
         }
-        let (text, _) = render_tree(owner, None, &rs, Timestamp::UNIX_EPOCH, false, 200, None);
+        let (text, _) = render_tree(
+            owner,
+            None,
+            &[],
+            &rs,
+            Timestamp::UNIX_EPOCH,
+            false,
+            200,
+            None,
+        );
         assert!(text.contains(&format!("resumes {}", &earlier[..8])));
         let mut no_match = rs;
         for r in &mut no_match {
@@ -2168,13 +2483,15 @@ mod tests {
         let (text, _) = render_tree(
             owner,
             None,
+            &[],
             &no_match,
             Timestamp::UNIX_EPOCH,
             false,
             200,
             None,
         );
-        assert!(text.contains("session created outside this trace"));
+        assert!(text.contains("(resumes a session from outside this trace)"));
+        assert!(!text.contains("session created outside this trace"));
     }
 
     #[test]
@@ -2215,7 +2532,16 @@ mod tests {
             "session",
             "fork-9",
         ));
-        let (text, _) = render_tree(owner, None, &rs, Timestamp::UNIX_EPOCH, false, 200, None);
+        let (text, _) = render_tree(
+            owner,
+            None,
+            &[],
+            &rs,
+            Timestamp::UNIX_EPOCH,
+            false,
+            200,
+            None,
+        );
         let line_of = |inv: &str| {
             text.lines()
                 .find(|l| l.contains(&inv[..8]))
@@ -2233,7 +2559,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            line_of(orphan_fork).contains("session created outside this trace"),
+            line_of(orphan_fork).contains("(forks a session from outside this trace)"),
             "{text}"
         );
         let fresh_line = line_of(fresh);
@@ -2252,7 +2578,7 @@ mod tests {
         b["turn"] = serde_json::json!("B");
         a["turn"] = serde_json::json!("A");
         let rs = vec![record(&b.to_string()), record(&a.to_string())];
-        let (json, _) = render_json(ROOT, None, &rs).unwrap();
+        let (json, _) = render_json(ROOT, None, &[], &rs).unwrap();
         let turns = serde_json::from_str::<serde_json::Value>(&json).unwrap()["invocations"][0]
             ["turns"]
             .clone();
@@ -2290,7 +2616,16 @@ mod tests {
             e.payload.native = Some(serde_json::json!({"x":"\x1b[1m"}));
         }
         for (text, _) in [
-            render_tree(ROOT, None, &rs, Timestamp::UNIX_EPOCH, false, 200, None),
+            render_tree(
+                ROOT,
+                None,
+                &[],
+                &rs,
+                Timestamp::UNIX_EPOCH,
+                false,
+                200,
+                None,
+            ),
             render_flat(&rs, false, 200),
             render_flat(&rs, true, 200),
         ] {
@@ -2310,6 +2645,7 @@ mod tests {
         let (verbose_tree, _) = render_tree(
             ROOT,
             Some(&indexed),
+            &[],
             &rs,
             Timestamp::UNIX_EPOCH,
             true,
@@ -2433,7 +2769,16 @@ mod tests {
             "pid":1,"cmd":"run","agent":"x","session":null,"cwd_arg":null,"profile_arg":null,
             "harness_arg":null,"json":false,"prompt_source":null,"prompt_file":null,"prompt":null,"passthrough":[]
         })).unwrap()];
-        let (tree, _) = render_tree("trace", None, &rs, Timestamp::UNIX_EPOCH, false, 200, None);
+        let (tree, _) = render_tree(
+            "trace",
+            None,
+            &[],
+            &rs,
+            Timestamp::UNIX_EPOCH,
+            false,
+            200,
+            None,
+        );
         assert!(tree.contains("😀😀😀😀😀😀😀😀"));
         assert!(tree.contains("éééééééé"));
     }
@@ -2448,7 +2793,7 @@ mod tests {
             s.payload.cmd = Command::Resume;
             s.payload.session = Some("same".into());
         }
-        let (tree, _) = render_tree(ROOT, None, &rs, Timestamp::UNIX_EPOCH, false, 48, None);
+        let (tree, _) = render_tree(ROOT, None, &[], &rs, Timestamp::UNIX_EPOCH, false, 48, None);
         for line in tree
             .lines()
             .filter(|l| l.contains("start") || l.contains("resume"))
@@ -2510,6 +2855,7 @@ mod tests {
             let (text, _) = render_tree(
                 ROOT,
                 None,
+                &[],
                 &[start.clone(), roleless],
                 now,
                 false,
@@ -2525,7 +2871,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(s.payload.agent.as_deref(), Some("worker"));
-        let (text, _) = render_tree(ROOT, None, &[start, old], now, false, 200, None);
+        let (text, _) = render_tree(ROOT, None, &[], &[start, old], now, false, 200, None);
         assert!(text.contains(" launch worker "), "{text}");
     }
 
@@ -2576,7 +2922,7 @@ mod tests {
         assert!(flat.contains("child pid=101 pgid=101 supervisor=99"));
         assert!(flat.contains("session session-1"));
         assert!(flat.contains("signal 15 → descendants by pid 99 [timeout]"));
-        let (json, _) = render_json(ROOT, None, &rs).unwrap();
+        let (json, _) = render_json(ROOT, None, &[], &rs).unwrap();
         let invocation =
             &serde_json::from_str::<serde_json::Value>(&json).unwrap()["invocations"][0];
         assert!(invocation.get("child").is_some());
@@ -2610,7 +2956,7 @@ mod tests {
 
     fn resolve(dir: &Path, selector: &str) -> (Result<Option<String>>, String) {
         let mut err = Vec::new();
-        let result = resolve_root_session(dir, selector, &mut err);
+        let result = resolve_log_id(dir, &dir.join("no-sessions"), selector, &mut err);
         (result, String::from_utf8(err).unwrap())
     }
 
@@ -2624,12 +2970,69 @@ mod tests {
     const T3: &str = "2026-01-01T00:00:03Z";
 
     #[test]
+    fn catalog_attaches_joined_lines_to_their_trace_oldest_first() {
+        let td = TempDir::new("catalog-joined");
+        let joined_line = |trace: &str, ts: &str, inv: &str| {
+            let mut line = index(trace, ts);
+            line["inv"] = serde_json::json!(inv);
+            line["joined"] = serde_json::json!(true);
+            line
+        };
+        let lone = "99999999-9999-4999-8999-999999999999";
+        let unindexed = "77777777-7777-4777-8777-777777777777";
+        fs::write(
+            td.path().join("traces.jsonl"),
+            [
+                joined_line(ROOT, T3, "late"),
+                index(ROOT, T0),
+                joined_line(ROOT, T1, "early"),
+                joined_line(lone, T2, "alone"),
+                joined_line(unindexed, T2, "u"),
+            ]
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+        )
+        .unwrap();
+        write_trace(td.path(), ROOT, &[start(T0, "root", None)]);
+        write_trace(td.path(), unindexed, &[start(T0, "first", None)]);
+        let mut err = Vec::new();
+        let entries = load_catalog(td.path(), &mut err).unwrap();
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec![ROOT, unindexed, lone]
+        );
+        let root = &entries[0];
+        assert!(root.index.as_ref().is_some_and(|i| !i.joined));
+        assert_eq!(
+            root.joins
+                .iter()
+                .map(|j| j.inv.as_str())
+                .collect::<Vec<_>>(),
+            vec!["early", "late"]
+        );
+        assert_eq!(root.positions, vec![1, 2, 0]);
+        assert_eq!(match_trace(&entries, &ROOT[..8]), TraceMatch::Unique(0));
+        let u = &entries[1];
+        assert!(u.index.is_none() && u.exists);
+        assert_eq!(u.start.as_ref().map(|s| s.inv.as_str()), Some("first"));
+        assert_eq!(u.joins.len(), 1);
+        let alone = &entries[2];
+        assert!(alone.index.is_none() && !alone.exists && alone.start.is_none());
+        assert_eq!(alone.joins.len(), 1);
+        assert_eq!(alone.joins[0].inv, "alone");
+    }
+
+    #[test]
     fn match_trace_reports_unique_none_and_every_ambiguous_candidate() {
         let entry = |id: &str| Entry {
             id: id.into(),
             index: None,
             exists: true,
             start: None,
+            joins: Vec::new(),
+            positions: Vec::new(),
         };
         let near = "11111111-1111-4111-8111-111111111112";
         let entries = [entry(ROOT), entry(near), entry(CHILD)];
@@ -2872,6 +3275,8 @@ mod tests {
             index: None,
             exists: true,
             start: None,
+            joins: Vec::new(),
+            positions: Vec::new(),
         };
         let e = root_session_of(td.path(), &entry, &mut Vec::new()).unwrap_err();
         assert!(format!("{e:#}").contains("reading audit file"), "{e:#}");
@@ -2911,5 +3316,597 @@ mod tests {
         write_trace(td.path(), ROOT, &[start(T0, "evil\u{1b}[2J", None)]);
         let e = resolve_err(td.path(), &ROOT[..8]);
         assert!(!e.contains('\u{1b}'), "{e:?}");
+    }
+
+    const JOIN_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const JOIN_B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    const LATER: &str = "55555555-5555-4555-8555-555555555555";
+
+    /// An index line for `trace` at `ts` naming `inv`, joined when `joined`,
+    /// with its own cwd, config and env.
+    fn index_line(trace: &str, ts: &str, inv: &str, joined: bool, tag: &str) -> serde_json::Value {
+        let mut line = index(trace, ts);
+        line["inv"] = serde_json::json!(inv);
+        line["cmd"] = serde_json::json!(if joined { "resume" } else { "launch" });
+        line["cwd"] = serde_json::json!(format!("/cwd-{tag}"));
+        line["config"] = serde_json::json!(format!("/config-{tag}"));
+        line["env"] = serde_json::json!({ "CCC_TAG": tag });
+        line["env_other"] = serde_json::json!([]);
+        if joined {
+            line["joined"] = serde_json::json!(true);
+        }
+        line
+    }
+
+    fn write_index_lines(dir: &Path, lines: &[serde_json::Value]) {
+        fs::write(
+            dir.join("traces.jsonl"),
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        )
+        .unwrap();
+    }
+
+    fn run_log(dir: &Path, options: LogOptions) -> (i32, String, String) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = log_with(
+            dir,
+            &options,
+            Timestamp::UNIX_EPOCH,
+            400,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// A trace whose origin root `ROOT` holds `root-session`, joined at T2 by
+    /// `JOIN_B` (holding `child-session`) and at T1 by `JOIN_A` (holding
+    /// `root-session`); `LATER` is another trace started at T1.
+    fn joined_fixture(dir: &Path) {
+        write_index_lines(
+            dir,
+            &[
+                index_line(ROOT, T0, ROOT, false, "origin"),
+                index_line(LATER, T1, LATER, false, "later"),
+                index_line(ROOT, T2, JOIN_B, true, "b"),
+                index_line(ROOT, T1, JOIN_A, true, "a"),
+            ],
+        );
+        write_trace(
+            dir,
+            ROOT,
+            &[
+                start(T0, ROOT, None),
+                sess("spawn", T0, ROOT, None, Some("root-session")),
+                start(T0, CHILD, Some(ROOT)),
+                sess("spawn", T0, CHILD, None, Some("child-session")),
+                sess("start", T1, JOIN_A, None, Some("root-session")),
+                sess("spawn", T1, JOIN_A, None, Some("root-session")),
+                sess("start", T2, JOIN_B, None, Some("child-session")),
+                sess("spawn", T2, JOIN_B, None, Some("child-session")),
+            ],
+        );
+        write_trace(dir, LATER, &[start(T1, LATER, None)]);
+    }
+
+    #[test]
+    fn listing_prints_joined_rows_in_time_order_with_their_own_columns() {
+        let td = TempDir::new("listing-joined");
+        joined_fixture(td.path());
+        let (code, listing, _) = run_log(td.path(), LogOptions::default());
+        assert_eq!(code, 0);
+        let rows = listing.lines().skip(1).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 4, "{listing}");
+        assert!(rows[0].starts_with(&ROOT[..8]) && rows[0].contains("launch worker /cwd-origin"));
+        // LATER and JOIN_A share T1; LATER's index line comes first in the file.
+        assert!(rows[1].starts_with(&LATER[..8]), "{listing}");
+        let joined_a = rows[2];
+        assert!(
+            joined_a.starts_with(&ROOT[..8])
+                && joined_a.contains(&format!(
+                    "resume worker (joined {}) /cwd-a /config-a",
+                    &JOIN_A[..8]
+                ))
+                && joined_a.ends_with("CCC_TAG=a"),
+            "{listing}"
+        );
+        assert!(!joined_a.contains(JOIN_A), "{listing}");
+        assert!(
+            rows[3].starts_with(&ROOT[..8])
+                && rows[3].contains(&format!("(joined {})", &JOIN_B[..8]))
+        );
+        let (_, verbose, _) = run_log(
+            td.path(),
+            LogOptions {
+                verbose: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            verbose.contains(&format!("{ROOT} "))
+                && verbose.contains(&format!("(joined {JOIN_A})"))
+        );
+    }
+
+    #[test]
+    fn listing_without_joined_lines_is_pinned_byte_for_byte() {
+        let td = TempDir::new("listing-bytes");
+        let empty = "cccccccc-0000-4000-8000-000000000003";
+        write_index_lines(td.path(), &[index_line(ROOT, T0, ROOT, false, "origin")]);
+        write_trace(td.path(), ROOT, &[start(T0, ROOT, None)]);
+        write_trace(td.path(), LATER, &[start(T1, LATER, None)]);
+        fs::write(td.path().join(format!("{empty}.jsonl")), "").unwrap();
+        let at = |ts: &str| time(ts.parse().unwrap(), "%m-%d %H:%M:%S");
+        for verbose in [false, true] {
+            let id = |id: &str| {
+                if verbose {
+                    id.to_string()
+                } else {
+                    id[..8].to_string()
+                }
+            };
+            let (code, listing, err) = run_log(
+                td.path(),
+                LogOptions {
+                    verbose,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(code, 0);
+            assert!(err.is_empty(), "{err}");
+            assert_eq!(
+                listing,
+                format!(
+                    "TRACE STARTED ROOT CWD CONFIG AGENTS ENV\n\
+                     {} {} launch worker /cwd-origin /config-origin - CCC_TAG=origin\n\
+                     {} {} run worker (unindexed) /work - - -\n\
+                     {} - - - - - -\n",
+                    id(ROOT),
+                    at(T0),
+                    id(LATER),
+                    at(T1),
+                    id(empty),
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn listing_of_joined_lines_without_an_origin_line() {
+        let td = TempDir::new("listing-joined-only");
+        write_index_lines(
+            td.path(),
+            &[
+                index_line(ROOT, T1, JOIN_A, true, "a"),
+                index_line(OTHER, T2, JOIN_B, true, "b"),
+            ],
+        );
+        write_trace(
+            td.path(),
+            ROOT,
+            &[sess("start", T1, JOIN_A, None, Some("s"))],
+        );
+        let (_, listing, _) = run_log(td.path(), LogOptions::default());
+        let rows = listing.lines().skip(1).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3, "{listing}");
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with(&ROOT[..8]) && r.contains("(unindexed)")));
+        assert!(rows.iter().any(
+            |r| r.starts_with(&ROOT[..8]) && r.contains(&format!("(joined {})", &JOIN_A[..8]))
+        ));
+        assert!(rows.iter().any(
+            |r| r.starts_with(&OTHER[..8]) && r.contains(&format!("(joined {})", &JOIN_B[..8]))
+        ));
+        assert!(
+            !rows.iter().any(|r| r.contains(" - - - - - -")),
+            "{listing}"
+        );
+        let (code, tree, err) = run_log(
+            td.path(),
+            LogOptions {
+                trace: Some(ROOT[..8].into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "{err}");
+        let mut lines = tree.lines();
+        assert_eq!(
+            lines.next(),
+            Some(format!("trace {ROOT} (unindexed)").as_str())
+        );
+        assert!(lines
+            .next()
+            .unwrap()
+            .starts_with(&format!("joined {} resume worker started ", &JOIN_A[..8])));
+    }
+
+    #[test]
+    fn latest_counts_joined_lines() {
+        let td = TempDir::new("latest-joined");
+        joined_fixture(td.path());
+        let latest = LogOptions {
+            latest: true,
+            ..Default::default()
+        };
+        let (_, tree, _) = run_log(td.path(), latest.clone());
+        assert!(tree.starts_with(&format!("trace {ROOT} ")), "{tree}");
+        write_index_lines(
+            td.path(),
+            &[
+                index_line(ROOT, T0, ROOT, false, "origin"),
+                index_line(LATER, T2, LATER, false, "later"),
+                index_line(ROOT, T1, JOIN_A, true, "a"),
+            ],
+        );
+        let (_, tree, _) = run_log(td.path(), latest);
+        assert!(tree.starts_with(&format!("trace {LATER} ")), "{tree}");
+    }
+
+    #[test]
+    fn tree_header_and_json_carry_joined_lines() {
+        let td = TempDir::new("tree-joined");
+        joined_fixture(td.path());
+        let select = |verbose, json| LogOptions {
+            trace: Some(ROOT[..8].into()),
+            verbose,
+            json,
+            ..Default::default()
+        };
+        let (_, tree, _) = run_log(td.path(), select(false, false));
+        let lines = tree.lines().collect::<Vec<_>>();
+        assert!(lines[0].starts_with(&format!("trace {ROOT} root launch worker started ")));
+        assert!(
+            lines[1].starts_with(&format!("joined {} resume worker started ", &JOIN_A[..8])),
+            "{tree}"
+        );
+        assert!(
+            lines[1].contains(" config /config-a env CCC_TAG=a"),
+            "{tree}"
+        );
+        assert!(
+            lines[2].starts_with(&format!("joined {} resume worker started ", &JOIN_B[..8])),
+            "{tree}"
+        );
+        let roots = lines
+            .iter()
+            .filter(|l| l.starts_with("├─ ") || l.starts_with("└─ "))
+            .count();
+        assert_eq!(roots, 3, "{tree}");
+        assert!(lines[3].starts_with(&format!("├─ {}", &ROOT[..8])));
+        assert!(lines[4].starts_with(&format!("│  └─ {}", &CHILD[..8])));
+        let (_, verbose, _) = run_log(td.path(), select(true, false));
+        assert!(
+            verbose.contains(&format!("joined {JOIN_A} resume")),
+            "{verbose}"
+        );
+        let (_, json, _) = run_log(td.path(), select(false, true));
+        let json = serde_json::from_str::<serde_json::Value>(&json).unwrap();
+        assert_eq!(json["index"]["inv"], ROOT);
+        assert_eq!(json["joins"][0]["inv"], JOIN_A);
+        assert_eq!(json["joins"][1]["inv"], JOIN_B);
+        assert_eq!(json["joins"][1]["joined"], true);
+        let (_, json, _) = run_log(
+            td.path(),
+            LogOptions {
+                trace: Some(LATER[..8].into()),
+                json: true,
+                ..Default::default()
+            },
+        );
+        let json = serde_json::from_str::<serde_json::Value>(&json).unwrap();
+        assert!(json.get("joins").is_none(), "{json}");
+    }
+
+    #[test]
+    fn root_session_of_a_joined_trace_is_the_origin_roots() {
+        let td = TempDir::new("resolve-joined");
+        joined_fixture(td.path());
+        assert_eq!(
+            resolve(td.path(), &ROOT[..8]).0.unwrap().as_deref(),
+            Some("root-session")
+        );
+        fs::remove_file(td.path().join("traces.jsonl")).unwrap();
+        assert_eq!(
+            resolve(td.path(), &ROOT[..8]).0.unwrap().as_deref(),
+            Some("root-session")
+        );
+        write_trace(
+            td.path(),
+            OTHER,
+            &[
+                sess("start", T0, JOIN_A, None, Some("a-session")),
+                sess("start", T1, JOIN_B, None, Some("b-session")),
+            ],
+        );
+        let e = resolve_err(td.path(), &OTHER[..8]);
+        assert!(e.contains("multiple root invocations"), "{e}");
+    }
+
+    /// A start of `inv` at `ts` resuming `session`, with `prior` recorded.
+    fn resume_start(
+        ts: &str,
+        inv: &str,
+        session: &str,
+        fork: bool,
+        prior: Option<(&str, &str)>,
+    ) -> Record {
+        let mut json = value("start", ts, inv, None);
+        json["cmd"] = serde_json::json!("resume");
+        json["session"] = serde_json::json!(session);
+        json["fork"] = serde_json::json!(fork);
+        if let Some((trace, prior_inv)) = prior {
+            json["prior_trace"] = serde_json::json!(trace);
+            json["prior_inv"] = serde_json::json!(prior_inv);
+        }
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn tree_line(text: &str, inv: &str) -> String {
+        text.lines()
+            .find(|l| l.contains(&inv[..8]) && !l.starts_with("trace "))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("no line for {inv} in\n{text}"))
+    }
+
+    #[test]
+    fn annotations_name_the_recorded_or_latest_earlier_holder() {
+        let a = "a0000000-0000-4000-8000-00000000000a";
+        let b = "b0000000-0000-4000-8000-00000000000b";
+        let c = "c0000000-0000-4000-8000-00000000000c";
+        let d = "d0000000-0000-4000-8000-00000000000d";
+        let e = "e0000000-0000-4000-8000-00000000000e";
+        let f = "f0000000-0000-4000-8000-00000000000f";
+        let g = "90000000-0000-4000-8000-000000000009";
+        let rs = vec![
+            sess("start", T0, a, None, None),
+            sess("spawn", T0, a, None, Some("chain")),
+            resume_start(T1, b, "chain", false, None),
+            sess("spawn", T1, b, None, Some("chain")),
+            resume_start(T2, c, "chain", false, None),
+            sess("spawn", T2, c, None, Some("chain")),
+            resume_start(T3, d, "chain", false, Some((ROOT, a))),
+            resume_start(T3, e, "remote", false, Some((OTHER, CHILD))),
+            resume_start(T3, f, "remote", true, Some((OTHER, CHILD))),
+            resume_start(T3, g, "nowhere", true, None),
+        ];
+        let (text, _) = render_tree(
+            ROOT,
+            None,
+            &[],
+            &rs,
+            Timestamp::UNIX_EPOCH,
+            false,
+            400,
+            None,
+        );
+        assert!(!tree_line(&text, a).contains("(resumes"), "{text}");
+        assert!(
+            tree_line(&text, b).contains(&format!("(resumes {})", &a[..8])),
+            "{text}"
+        );
+        assert!(
+            tree_line(&text, c).contains(&format!("(resumes {})", &b[..8])),
+            "{text}"
+        );
+        assert!(
+            tree_line(&text, d).contains(&format!("(resumes {})", &a[..8])),
+            "{text}"
+        );
+        assert!(
+            tree_line(&text, e).contains(&format!(
+                "(resumes {} in trace {})",
+                &CHILD[..8],
+                &OTHER[..8]
+            )),
+            "{text}"
+        );
+        assert!(
+            tree_line(&text, f).contains(&format!(
+                "(forks {} in trace {})",
+                &CHILD[..8],
+                &OTHER[..8]
+            )),
+            "{text}"
+        );
+        assert!(
+            tree_line(&text, g).contains("(forks a session from outside this trace)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("session created outside this trace"),
+            "{text}"
+        );
+        let (verbose, _) =
+            render_tree(ROOT, None, &[], &rs, Timestamp::UNIX_EPOCH, true, 400, None);
+        assert!(verbose.contains(&format!("(resumes {b})")), "{verbose}");
+        assert!(
+            verbose.contains(&format!("(resumes {CHILD} in trace {OTHER})")),
+            "{verbose}"
+        );
+        let first = vec![
+            resume_start(T1, b, "chain", false, None),
+            sess("start", T2, a, None, None),
+            sess("spawn", T2, a, None, Some("chain")),
+        ];
+        let (text, _) = render_tree(
+            ROOT,
+            None,
+            &[],
+            &first,
+            Timestamp::UNIX_EPOCH,
+            false,
+            400,
+            None,
+        );
+        assert!(
+            tree_line(&text, b).contains("(resumes a session from outside this trace)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn scan_traces_parses_only_files_containing_the_needle() {
+        let td = TempDir::new("scan-traces");
+        let needle = "abcd1234";
+        let with = "55555555-5555-4555-8555-555555555555";
+        let bad_with = "66666666-6666-4666-8666-666666666666";
+        let gone = "88888888-8888-4888-8888-888888888888";
+        write_trace(
+            td.path(),
+            with,
+            &[
+                start(T0, &format!("{needle}-inv"), None),
+                start(T1, "x", None),
+            ],
+        );
+        write_trace(td.path(), ROOT, &[start(T0, "other", None)]);
+        fs::write(td.path().join(format!("{OTHER}.jsonl")), "{not json\n").unwrap();
+        fs::write(
+            td.path().join(format!("{bad_with}.jsonl")),
+            format!(
+                "{{broken {needle}\n{}\n",
+                serde_json::to_string(&start(T0, needle, None)).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::create_dir(td.path().join(format!("{gone}.jsonl"))).unwrap();
+        let mention = "77777777-7777-4777-8777-777777777777";
+        write_trace(
+            td.path(),
+            mention,
+            &[record_with_field("start", T0, "y", "prompt", needle)],
+        );
+        let mut err = Vec::new();
+        let mut entries = load_catalog(td.path(), &mut err).unwrap();
+        let mut err = Vec::new();
+        entries.push(Entry {
+            id: gone.into(),
+            index: None,
+            exists: true,
+            start: None,
+            joins: Vec::new(),
+            positions: Vec::new(),
+        });
+        let found = scan_traces(td.path(), &entries, needle, &mut err).unwrap();
+        let mut found = found
+            .iter()
+            .map(|(trace, invs)| {
+                (
+                    trace.as_str(),
+                    invs.iter().map(|i| i.inv.as_str()).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![(with, vec!["abcd1234-inv"]), (bad_with, vec![needle]),]
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(!err.contains(OTHER), "{err}");
+        assert!(!err.contains(ROOT), "{err}");
+        assert!(err.contains("skipping malformed audit line in"), "{err}");
+        assert!(err.contains(bad_with), "{err}");
+        assert!(
+            err.contains(&format!(
+                "skipping {}",
+                td.path().join(format!("{gone}.jsonl")).display()
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn prefix_resolution_counts_one_session_once_and_refuses_several() {
+        let td = TempDir::new("prefix-sessions");
+        let sessions = td.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let held = "feed0001-aaaa";
+        write_trace(
+            td.path(),
+            ROOT,
+            &[
+                start(T0, "root", None),
+                sess("session", T1, "feed0001-inv", None, Some(held)),
+                start(T1, "feed0002-inv", Some("root")),
+                start(T2, "feed0003-inv", Some("root")),
+                sess("session", T3, "feed0003-inv", None, Some("other-session")),
+            ],
+        );
+        write_index(td.path(), &[(ROOT, "root")]);
+        fs::write(sessions.join(format!("{held}.json")), "{}").unwrap();
+        fs::write(sessions.join("feed0009-zzzz.json"), "{}").unwrap();
+        fs::write(sessions.join("feed0001-note.txt"), "").unwrap();
+        let resolve = |selector: &str| {
+            let mut err = Vec::new();
+            let r = resolve_log_id(td.path(), &sessions, selector, &mut err);
+            (r, String::from_utf8(err).unwrap())
+        };
+
+        let (r, err) = resolve("feed0001");
+        assert_eq!(r.unwrap().as_deref(), Some(held));
+        assert!(
+            err.contains(&format!(
+                "note: invocation feed0001-inv in trace {ROOT} resolves to session {held}"
+            )),
+            "{err}"
+        );
+
+        let (r, err) = resolve("feed0009");
+        assert_eq!(r.unwrap().as_deref(), Some("feed0009-zzzz"));
+        assert!(
+            err.contains("note: session prefix feed0009 resolves to session feed0009-zzzz"),
+            "{err}"
+        );
+
+        let e = format!("{:#}", resolve("feed000").0.unwrap_err());
+        assert!(
+            e.contains("ambiguous selector feed000; matching invocations: "),
+            "{e}"
+        );
+        assert!(e.contains(&format!("{ROOT}/feed0001-inv")), "{e}");
+        assert!(e.contains(&format!("{ROOT}/feed0003-inv")), "{e}");
+        assert!(!e.contains("feed0002-inv"), "{e}");
+        assert!(
+            e.contains(&format!("matching sessions: {held}, feed0009-zzzz")),
+            "{e}"
+        );
+        assert!(e.contains("use a full id from `ccc log --verbose`"), "{e}");
+
+        let e = format!("{:#}", resolve("feed0002").0.unwrap_err());
+        assert_eq!(
+            e,
+            format!("invocation feed0002-inv in trace {ROOT} recorded no session; inspect it with `ccc log {ROOT}`")
+        );
+
+        assert_eq!(resolve("cafe").0.unwrap(), None);
+
+        // A selector that cannot start an invocation id skips the trace scan
+        // and still matches session records.
+        write_trace(
+            td.path(),
+            OTHER,
+            &[sess(
+                "session",
+                T0,
+                "designer-inv",
+                None,
+                Some("designer-held"),
+            )],
+        );
+        fs::write(sessions.join("designer-sess.json"), "{}").unwrap();
+        let (r, err) = resolve("designer");
+        assert_eq!(r.unwrap().as_deref(), Some("designer-sess"));
+        assert!(
+            err.contains("note: session prefix designer resolves to session designer-sess"),
+            "{err}"
+        );
     }
 }

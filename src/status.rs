@@ -621,14 +621,7 @@ fn row_status(
         })
     };
     let cmd = start
-        .map(|s| {
-            match s.payload.cmd {
-                audit::Command::Run => "run",
-                audit::Command::Resume => "resume",
-                audit::Command::Launch => "launch",
-            }
-            .to_string()
-        })
+        .map(|s| s.payload.cmd.as_str().to_string())
         .unwrap_or_else(|| "incomplete".into());
     let fact = |p: &ProcessObservation| match p.alive {
         Some(true) => audit_view::ProcessFact::Alive,
@@ -1621,6 +1614,8 @@ mod tests {
             parent: parent.map(str::to_string),
             payload: StartPayload {
                 cache_ttl_arg: None,
+                prior_trace: None,
+                prior_inv: None,
                 pid: u32::MAX,
                 cmd: Command::Run,
                 agent: Some("worker".into()),
@@ -1701,6 +1696,8 @@ mod tests {
                 index: None,
                 exists: true,
                 start: None,
+                joins: Vec::new(),
+                positions: Vec::new(),
             },
             invocations,
         }
@@ -1820,6 +1817,83 @@ mod tests {
         assert_eq!(scope.source, ScopeSource::Env);
         assert_eq!(scope.root.as_deref(), Some(near_inv));
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn a_trace_with_two_roots_scopes_each_root_and_kills_both() {
+        let grandchild = "55555555-5555-4555-8555-555555555555";
+        let joined_child = "66666666-6666-4666-8666-666666666666";
+        let with_pid = |mut record: Record, pid: u32| {
+            if let Record::Start(s) = &mut record {
+                s.payload.pid = pid;
+            }
+            record
+        };
+        let data = trace(vec![
+            with_pid(start(ROOT, None, "2026-01-01T00:00:00Z"), 100),
+            start(CHILD, Some(ROOT), "2026-01-01T00:00:01Z"),
+            start(grandchild, Some(CHILD), "2026-01-01T00:00:02Z"),
+            with_pid(start(SIBLING, None, "2026-01-01T00:00:03Z"), 200),
+            start(joined_child, Some(SIBLING), "2026-01-01T00:00:04Z"),
+            end(CHILD, Some(0), None),
+        ]);
+        let catalog = [data];
+        let by_id = catalog[0]
+            .invocations
+            .iter()
+            .map(|i| (i.inv.clone(), i))
+            .collect::<HashMap<_, _>>();
+        let scope = |kind, root: Option<&str>| Scope {
+            kind,
+            source: ScopeSource::None,
+            trace: Some(TRACE.into()),
+            root: root.map(str::to_string),
+        };
+        let ids = |rows: &[Row]| {
+            let mut ids = rows
+                .iter()
+                .map(|r| r.invocation.inv.clone())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+
+        let rows = selected(&catalog, &scope(ScopeKind::Trace, None));
+        assert_eq!(rows.len(), 5);
+        let roots = rows
+            .iter()
+            .filter(|r| depth(r, &by_id) == 0)
+            .map(|r| r.invocation.inv.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(roots, vec![ROOT, SIBLING]);
+
+        let subtree = selected(&catalog, &scope(ScopeKind::Subtree, Some(CHILD)));
+        assert_eq!(ids(&subtree), vec![grandchild.to_string()]);
+        let subtree = selected(&catalog, &scope(ScopeKind::Subtree, Some(ROOT)));
+        assert_eq!(
+            ids(&subtree),
+            vec![CHILD.to_string(), grandchild.to_string()]
+        );
+
+        let mut err = Vec::new();
+        let targets = resolve_kill_targets(
+            &catalog,
+            &scope(ScopeKind::Trace, None),
+            &[],
+            true,
+            &mut err,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(err.is_empty());
+        let mut expected = vec![
+            ROOT.to_string(),
+            SIBLING.to_string(),
+            grandchild.to_string(),
+            joined_child.to_string(),
+        ];
+        expected.sort();
+        assert_eq!(ids(&targets), expected);
     }
 
     #[test]

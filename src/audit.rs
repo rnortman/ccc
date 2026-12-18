@@ -20,6 +20,9 @@ use crate::procs::ProcId;
 pub enum IndexPolicy {
     Append,
     AppendIfAbsent,
+    /// Append an index line marked `joined`, whether or not the trace already
+    /// has one.
+    Join,
     None,
 }
 
@@ -94,6 +97,20 @@ impl Lineage {
         }
     }
 
+    /// The lineage of a command that continues the existing trace `join` as a
+    /// new root when it runs from a plain shell; otherwise `from_env`'s.
+    pub fn from_env_joining(env: &dyn EnvSource, join: Option<&str>) -> Lineage {
+        match (inherited_lineage(env), join) {
+            (InheritedLineage::Absent, Some(trace)) => Lineage {
+                trace_id: trace.to_string(),
+                invocation_id: Uuid::new_v4().to_string(),
+                parent: None,
+                index_policy: IndexPolicy::Join,
+            },
+            _ => Lineage::from_env(env),
+        }
+    }
+
     pub fn child_env(&self) -> Vec<(String, String)> {
         vec![
             ("CCC_TRACE_ID".into(), self.trace_id.clone()),
@@ -115,6 +132,17 @@ pub enum Command {
     Run,
     Resume,
     Launch,
+}
+
+impl Command {
+    /// The command's name as `ccc` spells it, and as it serialises.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Resume => "resume",
+            Self::Launch => "launch",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +214,13 @@ pub struct StartPayload {
     /// `--cache-ttl` as given.
     #[serde(default)]
     pub cache_ttl_arg: Option<CacheTtl>,
+    /// Trace of the invocation that last held the resumed `session`, from its
+    /// session record, when the record named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_trace: Option<String>,
+    /// Invocation that last held the resumed `session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_inv: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,6 +393,13 @@ pub struct IndexLine {
     pub agents_config_exists: bool,
     pub env: BTreeMap<String, String>,
     pub env_other: Vec<String>,
+    /// Written by a shell resume that joined this existing trace as a new root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
+}
+
+fn is_joined_line(value: &serde_json::Value) -> bool {
+    value.get("joined").and_then(|x| x.as_bool()) == Some(true)
 }
 
 pub fn classify_env(vars: &[(String, String)]) -> (BTreeMap<String, String>, Vec<String>) {
@@ -499,6 +541,9 @@ pub fn append_index_if_absent(path: &Path, line: &str) -> Result<bool> {
                 }
                 continue;
             };
+            if is_joined_line(&existing) {
+                continue;
+            }
             if existing
                 .get("trace")
                 .and_then(|x| x.as_str())
@@ -524,7 +569,9 @@ pub fn append_index_if_absent(path: &Path, line: &str) -> Result<bool> {
     }
 }
 
-fn path_for(dir: &Path, id: &str) -> Result<PathBuf> {
+/// The trace file for trace `id` in audit directory `dir`; an error when `id`
+/// is not a UUID.
+pub(crate) fn path_for(dir: &Path, id: &str) -> Result<PathBuf> {
     parse_uuid(id).with_context(|| format!("invalid audit trace id {id:?}"))?;
     Ok(dir.join(format!("{id}.jsonl")))
 }
@@ -548,6 +595,12 @@ impl Recorder {
     }
 
     pub fn new(env: &dyn EnvSource) -> Result<Self> {
+        Self::new_joining(env, None)
+    }
+
+    /// A recorder whose lineage joins the existing trace `join` when `env`
+    /// carries no inherited lineage (`Lineage::from_env_joining`).
+    pub fn new_joining(env: &dyn EnvSource, join: Option<&str>) -> Result<Self> {
         let started_at = Timestamp::now();
         let dir = audit_dir(env);
         crate::fsutil::ensure_private_dir(&dir).context("preparing the audit directory")?;
@@ -555,7 +608,7 @@ impl Recorder {
         let agents_config_path = config::agents_config_path_in(env).path;
         let (classified, other) = classify_env(&env.vars_with_prefix("CCC_"));
         Ok(Self {
-            lineage: Lineage::from_env(env),
+            lineage: Lineage::from_env_joining(env, join),
             started_at,
             dir,
             config: config_path.to_string_lossy().into_owned(),
@@ -611,11 +664,12 @@ impl Recorder {
                 agents_config_exists: self.agents_config_exists,
                 env: self.env.clone(),
                 env_other: self.env_other.clone(),
+                joined: self.lineage.index_policy == IndexPolicy::Join,
             };
             let index_path = self.dir.join("traces.jsonl");
             let line = serde_json::to_string(&index)?;
             let result = match self.lineage.index_policy {
-                IndexPolicy::Append => append_line(&index_path, &line),
+                IndexPolicy::Append | IndexPolicy::Join => append_line(&index_path, &line),
                 IndexPolicy::AppendIfAbsent => {
                     append_index_if_absent(&index_path, &line).map(|_| ())
                 }
@@ -991,7 +1045,14 @@ pub fn read_trace_tolerant(
     diagnostic: &mut dyn Write,
 ) -> Result<Vec<Record>> {
     let path = path_for(dir, trace_id)?;
-    let records = read_records_values(&path, true, Some(diagnostic))?
+    let bytes = read_audit_file(&path)?;
+    Ok(parse_trace_tolerant(&path, &bytes, diagnostic))
+}
+
+/// Parses trace bytes already read from `path` as `read_trace_tolerant`
+/// does; `path` only names the file in diagnostics.
+pub fn parse_trace_tolerant(path: &Path, bytes: &[u8], diagnostic: &mut dyn Write) -> Vec<Record> {
+    parse_records_values(path, bytes, true, Some(&mut *diagnostic))
         .into_iter()
         .filter_map(|value| match serde_json::from_value(value) {
             Ok(record) => Some(record),
@@ -1004,14 +1065,15 @@ pub fn read_trace_tolerant(
                 None
             }
         })
-        .collect::<Vec<_>>();
-    Ok(records)
+        .collect()
 }
 
 pub fn read_index(dir: &Path) -> Result<Vec<IndexLine>> {
     read_index_with_diag(dir, None)
 }
 
+/// The index's lines in file order: the first origin line of each trace, and
+/// every joined line.
 pub fn read_index_with_diag(
     dir: &Path,
     diagnostic: Option<&mut dyn Write>,
@@ -1022,6 +1084,9 @@ pub fn read_index_with_diag(
     records
         .into_iter()
         .filter_map(|value| {
+            if is_joined_line(&value) {
+                return Some(serde_json::from_value(value));
+            }
             if seen.insert(
                 value
                     .get("trace")
@@ -1059,10 +1124,24 @@ fn read_records_with_diag(
 fn read_records_values(
     path: &Path,
     trace: bool,
-    mut diagnostic: Option<&mut dyn Write>,
+    diagnostic: Option<&mut dyn Write>,
 ) -> Result<Vec<serde_json::Value>> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading audit file {}", path.display()))?;
+    let bytes = read_audit_file(path)?;
+    Ok(parse_records_values(path, &bytes, trace, diagnostic))
+}
+
+fn read_audit_file(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("reading audit file {}", path.display()))
+}
+
+/// Splits audit-file bytes into JSON lines, reporting and skipping lines that
+/// do not parse and, for a trace, records of unknown type.
+fn parse_records_values(
+    path: &Path,
+    bytes: &[u8],
+    trace: bool,
+    mut diagnostic: Option<&mut dyn Write>,
+) -> Vec<serde_json::Value> {
     let mut values = Vec::new();
     let chunks = bytes.split(|b| *b == b'\n').collect::<Vec<_>>();
     for (n, line) in chunks.iter().enumerate() {
@@ -1111,7 +1190,7 @@ fn read_records_values(
             ),
         }
     }
-    Ok(values)
+    values
 }
 
 fn report_diag(diagnostic: &mut Option<&mut dyn Write>, message: impl std::fmt::Display) {
@@ -1138,6 +1217,8 @@ mod tests {
     fn start() -> StartPayload {
         StartPayload {
             cache_ttl_arg: None,
+            prior_trace: None,
+            prior_inv: None,
             pid: 42,
             cmd: Command::Run,
             agent: Some("scribe".into()),
@@ -1635,6 +1716,7 @@ mod tests {
             agents_config_exists: false,
             env: known,
             env_other: other,
+            joined: false,
         })
         .unwrap();
         assert!(!json.contains("top-secret"));
@@ -1822,6 +1904,7 @@ mod tests {
             agents_config_exists: true,
             env: BTreeMap::new(),
             env_other: vec![],
+            joined: false,
         })
         .unwrap()
     }
@@ -2318,5 +2401,154 @@ mod tests {
             })
             .unwrap();
         assert!(end.duration_ms > 1_000);
+    }
+
+    fn joined_index_line(trace: &str, inv: &str) -> String {
+        let mut value = serde_json::from_str::<serde_json::Value>(&index_line(trace, inv)).unwrap();
+        value["joined"] = serde_json::Value::Bool(true);
+        value.to_string()
+    }
+
+    #[test]
+    fn joining_lineage_applies_only_from_a_plain_shell() {
+        let join = Uuid::new_v4().to_string();
+        let joined = Lineage::from_env_joining(&env(&[]), Some(&join));
+        assert_eq!(joined.trace_id, join);
+        assert_ne!(joined.invocation_id, join);
+        assert!(Uuid::parse_str(&joined.invocation_id).is_ok());
+        assert_eq!(joined.parent, None);
+        assert_eq!(joined.index_policy, IndexPolicy::Join);
+
+        let fresh = Lineage::from_env_joining(&env(&[]), None);
+        assert_eq!(fresh.trace_id, fresh.invocation_id);
+        assert_eq!(fresh.index_policy, IndexPolicy::Append);
+
+        let trace = Uuid::new_v4().to_string();
+        let parent = Uuid::new_v4().to_string();
+        let child = Lineage::from_env_joining(
+            &env(&[
+                ("CCC_TRACE_ID", &trace),
+                ("CCC_PARENT_INVOCATION_ID", &parent),
+            ]),
+            Some(&join),
+        );
+        assert_eq!(child.trace_id, trace);
+        assert_eq!(child.parent.as_deref(), Some(parent.as_str()));
+        assert_eq!(child.index_policy, IndexPolicy::None);
+
+        let trace_only = Lineage::from_env_joining(&env(&[("CCC_TRACE_ID", &trace)]), Some(&join));
+        assert_eq!(trace_only.trace_id, trace);
+        assert_eq!(trace_only.parent, None);
+        assert_eq!(trace_only.index_policy, IndexPolicy::AppendIfAbsent);
+
+        let malformed = Lineage::from_env_joining(
+            &env(&[("CCC_TRACE_ID", ""), ("CCC_PARENT_INVOCATION_ID", &parent)]),
+            Some(&join),
+        );
+        assert_ne!(malformed.trace_id, join);
+        assert_eq!(malformed.trace_id, malformed.invocation_id);
+        assert_eq!(malformed.index_policy, IndexPolicy::Append);
+    }
+
+    #[test]
+    fn a_joining_recorder_adds_a_root_and_a_joined_index_line_to_the_trace() {
+        let dir = TempDir::new("audit-join");
+        let e = env(&[("XDG_STATE_HOME", dir.path().to_str().unwrap())]);
+        let origin = Recorder::new(&e).unwrap();
+        origin.start(start()).unwrap();
+        let trace = origin.lineage().trace_id.clone();
+
+        let joined = Recorder::new_joining(&e, Some(&trace)).unwrap();
+        joined.start(start()).unwrap();
+        assert_eq!(joined.trace_path(), origin.trace_path());
+        assert_eq!(
+            joined.lineage().child_env(),
+            vec![
+                ("CCC_TRACE_ID".into(), trace.clone()),
+                (
+                    "CCC_PARENT_INVOCATION_ID".into(),
+                    joined.lineage().invocation_id.clone()
+                )
+            ]
+        );
+        let starts = read_trace(&Recorder::dir_in(&e), &trace)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Start(s) => Some((s.inv, s.parent)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            starts,
+            vec![
+                (origin.lineage().invocation_id.clone(), None),
+                (joined.lineage().invocation_id.clone(), None)
+            ]
+        );
+        let index = read_index(&Recorder::dir_in(&e)).unwrap();
+        assert_eq!(index.len(), 2);
+        assert!(!index[0].joined);
+        assert_eq!(index[0].inv, origin.lineage().invocation_id);
+        assert!(index[1].joined);
+        assert_eq!(index[1].trace, trace);
+        assert_eq!(index[1].inv, joined.lineage().invocation_id);
+    }
+
+    #[test]
+    fn joined_index_lines_round_trip_and_never_count_as_origin_lines() {
+        let trace = Uuid::new_v4().to_string();
+        let origin = index_line(&trace, "origin");
+        assert!(!origin.contains("joined"), "{origin}");
+        assert!(!serde_json::from_str::<IndexLine>(&origin).unwrap().joined);
+        let joined = joined_index_line(&trace, "j1");
+        let parsed: IndexLine = serde_json::from_str(&joined).unwrap();
+        assert!(parsed.joined);
+        assert!(serde_json::to_string(&parsed)
+            .unwrap()
+            .contains("\"joined\":true"));
+
+        let dir = TempDir::new("audit-index-joined");
+        let other = Uuid::new_v4().to_string();
+        std::fs::write(
+            dir.path().join("traces.jsonl"),
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                joined_index_line(&trace, "j0"),
+                origin,
+                joined_index_line(&trace, "j1"),
+                index_line(&trace, "dup"),
+                joined_index_line(&other, "j2"),
+            ),
+        )
+        .unwrap();
+        let read = read_index(dir.path()).unwrap();
+        assert_eq!(
+            read.iter()
+                .map(|x| (x.inv.as_str(), x.joined))
+                .collect::<Vec<_>>(),
+            vec![("j0", true), ("origin", false), ("j1", true), ("j2", true)]
+        );
+
+        let path = dir.path().join("only-joined.jsonl");
+        std::fs::write(&path, format!("{}\n", joined_index_line(&other, "j"))).unwrap();
+        assert!(append_index_if_absent(&path, &index_line(&other, "origin")).unwrap());
+        assert!(!append_index_if_absent(&path, &index_line(&other, "again")).unwrap());
+    }
+
+    #[test]
+    fn start_payload_prior_holder_round_trips_and_is_omitted_when_absent() {
+        let text = serde_json::to_string(&start()).unwrap();
+        assert!(!text.contains("prior_"), "{text}");
+        let parsed: StartPayload = serde_json::from_str(&text).unwrap();
+        assert_eq!((parsed.prior_trace, parsed.prior_inv), (None, None));
+
+        let mut resumed = start();
+        resumed.prior_trace = Some("t".into());
+        resumed.prior_inv = Some("i".into());
+        let back: StartPayload =
+            serde_json::from_str(&serde_json::to_string(&resumed).unwrap()).unwrap();
+        assert_eq!(back.prior_trace.as_deref(), Some("t"));
+        assert_eq!(back.prior_inv.as_deref(), Some("i"));
     }
 }

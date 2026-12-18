@@ -79,6 +79,17 @@ pub fn try_lock_in(dir: &Path, id: &str) -> Result<Option<SessionLock>> {
 }
 
 impl SessionRecord {
+    /// The trace and invocation this record names as its last holder: `None`
+    /// when either is absent, an error when either is not a UUID.
+    pub fn holder(&self) -> Result<Option<(&str, &str)>> {
+        let (Some(trace), Some(inv)) = (self.trace.as_deref(), self.inv.as_deref()) else {
+            return Ok(None);
+        };
+        uuid::Uuid::parse_str(trace).context("invalid session trace backlink")?;
+        uuid::Uuid::parse_str(inv).context("invalid session invocation backlink")?;
+        Ok(Some((trace, inv)))
+    }
+
     /// Stamps `last_used_at` with this turn's time.
     pub fn touch(&mut self, now: jiff::Timestamp) {
         self.last_used_at = now;

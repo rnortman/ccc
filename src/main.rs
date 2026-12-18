@@ -61,7 +61,8 @@ enum Command {
     Kill(KillArgs),
     /// Run an agent type as a one-shot subagent.
     Run(RunArgs),
-    /// Continue a previous session by its id or by a trace prefix from `ccc log`.
+    /// Continue a previous session by its id, or by a trace, invocation or
+    /// session id prefix from `ccc log`.
     Resume(ResumeArgs),
     /// Print the resolution for an agent type without running anything.
     Which(WhichArgs),
@@ -165,9 +166,10 @@ struct RunArgs {
 
 #[derive(Debug, Args)]
 struct ResumeArgs {
-    /// Session id returned by a previous run, or a unique trace prefix from
-    /// `ccc log`, which continues that trace's root session.
-    #[arg(value_name = "SESSION-ID|TRACE-PREFIX")]
+    /// A session id, or a unique prefix of a trace, invocation or session id
+    /// shown by `ccc log`; a trace prefix continues that trace's root session,
+    /// an invocation prefix the session that invocation held.
+    #[arg(value_name = "ID")]
     session_id: String,
     /// Read the prompt from this file, or from stdin when it is `-`.
     #[arg(long)]
@@ -240,10 +242,10 @@ struct LaunchArgs {
     /// agent type nor --resume, a plain Claude session with no agent type.
     #[arg(conflicts_with = "resume")]
     agent: Option<String>,
-    /// Session id, or unique trace prefix from `ccc log` naming its root
-    /// session, to continue interactively; harness, agent, model and cwd come
-    /// from the record.
-    #[arg(long, value_name = "SESSION-ID|TRACE-PREFIX")]
+    /// A session id, or a unique prefix of a trace, invocation or session id
+    /// shown by `ccc log`, to continue interactively; harness, agent, model
+    /// and cwd come from the record.
+    #[arg(long, value_name = "ID")]
     resume: Option<String>,
     /// With --resume: start a new session from the recorded one, leaving it untouched.
     #[arg(long, requires = "resume")]
@@ -1468,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn both_resume_forms_advertise_a_session_id_or_trace_prefix() {
+    fn both_resume_forms_advertise_a_session_id_or_log_id_prefix() {
         let mut command = Cli::command();
         for name in ["resume", "launch"] {
             let help = command
@@ -1476,8 +1478,12 @@ mod tests {
                 .unwrap()
                 .render_help()
                 .to_string();
-            assert!(help.contains("SESSION-ID|TRACE-PREFIX"), "{name}: {help}");
-            assert!(help.contains("trace prefix"), "{name}: {help}");
+            assert!(help.contains("<ID>"), "{name}: {help}");
+            assert!(!help.contains("TRACE-PREFIX"), "{name}: {help}");
+            assert!(
+                help.contains("a unique prefix of a trace, invocation or session id"),
+                "{name}: {help}"
+            );
         }
     }
 

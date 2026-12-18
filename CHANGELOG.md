@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **Fixed: `ccc log` now shows a resumed workflow whole.** Each workflow is
+  recorded in the audit log as a *trace*, the unit `ccc log <trace>` shows.
+  Until now, resuming a session from a shell (`ccc resume` or
+  `ccc launch --resume`) started a fresh trace, so the subagents launched
+  before the resume vanished from the view. A shell resume now continues in
+  the trace its session came from, as an extra top-level entry of that trace,
+  and `ccc log <trace>` shows the work from before and after every resume in
+  one tree. In the trace listing each such resume gets its own row, marked
+  `(joined <inv>)` (`<inv>` being the resume's invocation id), and
+  `--latest` picks a workflow from the moment it is resumed. A fork from a
+  shell still starts a new trace. Workflows already split by resumes before
+  this version are not stitched back together; the next shell resume joins
+  the newest piece.
+- **New: resume by the ids `ccc log` prints.** `ccc resume` and
+  `ccc launch --resume` now also accept a unique prefix of an invocation id
+  (the short id each `ccc log` tree line starts with) or of a session id (the
+  `session=`/`thread=` value), so a subagent can be resumed without digging
+  its session id out of `ccc log --json`. A full session id and a trace
+  prefix work as before and are tried first; a prefix matching several
+  sessions is refused with the candidates listed. The argument is shown as
+  `<ID>` in `--help`.
+- In `ccc log` trees, a resumed row now names the invocation that last held
+  the session: `(resumes <inv>)`, `(resumes <inv> in trace <trace>)` when
+  that was in another trace, or `(resumes a session from outside this
+  trace)`, which replaces `(session created outside this trace)`. Forks read
+  `forks` in place of `resumes`. `ccc log --json` gains a `joins` list for
+  traces with joined resumes.
+
 ## 0.15.0 — 2026-12-11
 
 - **Changed by default: Claude runs on a subscription now always use the
