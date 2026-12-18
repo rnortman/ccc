@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-18
+
 - **Fixed: `ccc log` now shows a resumed workflow whole.** Each workflow is
   recorded in the audit log as a *trace*, the unit `ccc log <trace>` shows.
   Until now, resuming a session from a shell (`ccc resume` or
